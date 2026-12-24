@@ -71,9 +71,10 @@ func (l Loss) Pct() float64 {
 
 // Bucket is one row of a period table (an hour or a day).
 type Bucket struct {
-	From        int64           `json:"from"` // unix ms
-	To          int64           `json:"to"`
-	Label       string          `json:"label"`
+	From        int64  `json:"from"` // unix ms
+	To          int64  `json:"to"`
+	Label       string `json:"label"`
+	hasISP      bool
 	MeasuredSec int             `json:"measuredSec"` // seconds with a probe of the main target
 	ISP         Count           `json:"isp"`         // disruptions attributed to the provider
 	ISPLong     int             `json:"ispLong"`     // provider disruptions of at least one minute
@@ -134,15 +135,16 @@ type DocsisSummary struct {
 
 // Period is the evaluation of one period.
 type Period struct {
-	Days        int           `json:"days"`
-	Title       string        `json:"title"`
-	From        int64         `json:"from"`
-	To          int64         `json:"to"`
-	Total       Bucket        `json:"total"`
-	Buckets     []Bucket      `json:"buckets"`
-	DaysWithISP int           `json:"daysWithIsp"` // buckets with a provider disruption
-	Durations   [4]int        `json:"durations"`   // provider disruptions <10 s, <1 min, <10 min, longer
-	Docsis      DocsisSummary `json:"docsis"`
+	Days         int           `json:"days"`
+	Title        string        `json:"title"`
+	From         int64         `json:"from"`
+	To           int64         `json:"to"`
+	Total        Bucket        `json:"total"`
+	Buckets      []Bucket      `json:"buckets"`
+	DaysWithISP  int           `json:"daysWithIsp"`  // buckets with a provider disruption
+	DaysMeasured int           `json:"daysMeasured"` // buckets with measurements
+	Durations    [4]int        `json:"durations"`    // provider disruptions <10 s, <1 min, <10 min, longer
+	Docsis       DocsisSummary `json:"docsis"`
 }
 
 // PeriodReport holds all periods.
@@ -157,11 +159,77 @@ type PeriodReport struct {
 	Sessions    []store.SessionInfo `json:"sessions"`
 	Targets     []string            `json:"targets"`
 	Net         *netinfo.Snapshot   `json:"net"`
+	Overlaps    int                 `json:"overlaps"` // measurements (partly) covering the same time as another
 	DataSHA256  string              `json:"dataSha256"`
 }
 
 // isISP reports whether an incident class counts against the provider.
 func isISP(c string) bool { return c == "isp" || c == "isp_core" }
+
+// ispSeconds is the part of an incident that counts against the provider.
+func ispSeconds(in store.Incident) float64 {
+	if !isISP(in.Class) {
+		return 0
+	}
+	if n := in.Classes["isp"] + in.Classes["isp_core"]; n > 0 {
+		return float64(n)
+	}
+	return float64(in.Seconds)
+}
+
+// span is the part of a session that counts: where measurements overlap
+// (e.g. an imported copy or a second computer), every second counts once.
+type span struct {
+	store.SessionInfo
+	from, to int64 // unix ms
+}
+
+func countOnce(sessions []store.SessionInfo, now int64) (out []span, overlaps int) {
+	covered := int64(0)
+	for _, s := range sessions { // oldest first
+		x := span{s, max(s.StartedAt, covered), s.EndedAt}
+		if x.to == 0 {
+			x.to = now
+		}
+		if s.StartedAt < covered {
+			overlaps++
+		}
+		if x.from < x.to {
+			out = append(out, x)
+			covered = x.to
+		}
+	}
+	return out, overlaps
+}
+
+// inc is an incident with its place in a longer disruption: the monitor
+// stores disruptions in pieces (at most 15 minutes, split at midnight).
+type inc struct {
+	store.Incident
+	sid  int64
+	head int     // index of the first piece
+	sec  float64 // provider seconds of all pieces (head only)
+	end  int64
+	last int64 // start of the last piece
+}
+
+func joinPieces(list []inc) {
+	last := -1 // last provider piece
+	for i := range list {
+		in := &list[i]
+		in.head, in.sec, in.end, in.last = i, ispSeconds(in.Incident), in.End, in.T
+		if !isISP(in.Class) {
+			continue
+		}
+		if last >= 0 && in.T-list[last].End <= 2000 {
+			in.head = list[last].head
+			h := &list[in.head]
+			h.sec += in.sec
+			h.end, h.last = in.End, in.T
+		}
+		last = i
+	}
+}
 
 // BuildPeriods evaluates the given periods ending at now.
 func BuildPeriods(st *store.Store, now time.Time, days []int, version string) (PeriodReport, error) {
@@ -196,64 +264,87 @@ func BuildPeriods(st *store.Store, now time.Time, days []int, version string) (P
 	}
 
 	// Incidents and DOCSIS readings of all sessions (loaded once).
-	type inc struct {
-		store.Incident
-		sid int64
-	}
+	spans, overlaps := countOnce(sessions, now.UnixMilli())
+	rep.Overlaps = overlaps
 	var incidents []inc
 	var readings []docsis.Snapshot
-	for _, s := range sessions {
+	for _, s := range spans {
 		ins, err := st.Incidents(s.ID)
 		if err != nil {
 			return rep, err
 		}
 		for _, in := range ins {
-			incidents = append(incidents, inc{in, s.ID})
+			if in.T >= s.from-1000 && in.T < s.to {
+				incidents = append(incidents, inc{Incident: in, sid: s.ID})
+			}
 		}
 		raws, _ := st.DocsisSnapshots(s.ID)
 		for _, r := range raws {
 			var d docsis.Snapshot
-			if json.Unmarshal(r, &d) == nil {
+			if json.Unmarshal(r, &d) == nil && d.T >= s.from-1000 && d.T <= s.to {
 				readings = append(readings, d)
 			}
 		}
 	}
 	sort.Slice(incidents, func(i, j int) bool { return incidents[i].T < incidents[j].T })
+	joinPieces(incidents)
 
-	fill := func(b *Bucket) error {
+	// The periods share most of their days: read each day once.
+	cache := map[[2]int64]Bucket{}
+	measure := func(b *Bucket) error {
+		key := [2]int64{b.From, b.To}
+		if c, ok := cache[key]; ok {
+			b.Loss, b.hist, b.MeasuredSec, b.Latency = c.Loss, c.hist, c.MeasuredSec, c.Latency
+			return nil
+		}
 		b.Loss = map[string]Loss{}
 		b.hist = newHist()
-		for _, s := range sessions {
+		for _, s := range spans {
+			from, to := max(b.From, s.from), min(b.To, s.to)
+			if from >= to {
+				continue
+			}
 			for _, z := range []string{"LAN", "ISP_EDGE", "WAN"} {
-				n, lost, err := st.ZoneCounts(s.ID, z, b.From, b.To)
+				l := b.Loss[z]
+				err := st.EachZoneSample(s.ID, z, from*1e6, to*1e6, func(_, us int64) {
+					l.Sent++
+					if us < 0 {
+						l.Lost++
+					} else if z == "WAN" {
+						b.hist.add(us)
+					}
+				})
 				if err != nil {
 					return err
 				}
-				l := b.Loss[z]
-				l.Sent += n
-				l.Lost += lost
 				b.Loss[z] = l
-				if z == "WAN" {
-					b.MeasuredSec += n
-				}
 			}
-			if err := st.EachRTT(s.ID, "WAN", b.From, b.To, b.hist.add); err != nil {
-				return err
-			}
+		}
+		b.MeasuredSec = b.Loss["WAN"].Sent
+		b.Latency = b.hist.latency()
+		cache[key] = *b
+		return nil
+	}
+	fill := func(b *Bucket, periodFrom int64) error {
+		if err := measure(b); err != nil {
+			return err
 		}
 		for _, in := range incidents {
 			if in.T < b.From || in.T >= b.To {
 				continue
 			}
-			ispSec := float64(in.Classes["isp"] + in.Classes["isp_core"])
 			switch {
 			case isISP(in.Class):
-				if ispSec == 0 {
-					ispSec = float64(in.Seconds)
-				}
-				b.ISP.add(ispSec)
-				if ispSec >= 60 {
-					b.ISPLong++
+				// Counted where the disruption begins, its seconds where they happened.
+				b.hasISP = true
+				b.ISP.Sec += ispSeconds(in.Incident)
+				head := incidents[in.head]
+				if in.T == head.T || head.T < periodFrom && b.From == periodFrom && b.ISP.N == 0 {
+					b.ISP.N++
+					b.ISP.MaxSec = max(b.ISP.MaxSec, head.sec)
+					if head.sec >= 60 {
+						b.ISPLong++
+					}
 				}
 			case in.Class == "lan" || in.Class == "device":
 				b.Home.add(float64(in.Seconds))
@@ -261,7 +352,6 @@ func BuildPeriods(st *store.Store, now time.Time, days []int, version string) (P
 				b.TargetOnly.add(float64(in.Seconds))
 			}
 		}
-		b.Latency = b.hist.latency()
 		return nil
 	}
 
@@ -289,7 +379,7 @@ func BuildPeriods(st *store.Store, now time.Time, days []int, version string) (P
 				label = cur.Format("02.01. 15:04") + "–" + next.Format("15:04")
 			}
 			b := Bucket{From: max(cur.UnixMilli(), p.From), To: min(next.UnixMilli(), p.To), Label: germanWeekday(label, cur)}
-			if err := fill(&b); err != nil {
+			if err := fill(&b, p.From); err != nil {
 				return rep, err
 			}
 			p.Total.MeasuredSec += b.MeasuredSec
@@ -304,8 +394,11 @@ func BuildPeriods(st *store.Store, now time.Time, days []int, version string) (P
 				p.Total.Loss[z] = t
 			}
 			p.Total.hist.merge(b.hist)
-			if b.ISP.N > 0 {
+			if b.hasISP {
 				p.DaysWithISP++
+			}
+			if b.MeasuredSec > 0 {
+				p.DaysMeasured++
 			}
 			b.hist = nil
 			p.Buckets = append(p.Buckets, b)
@@ -314,13 +407,10 @@ func BuildPeriods(st *store.Store, now time.Time, days []int, version string) (P
 		p.Total.Latency = p.Total.hist.latency()
 		p.Total.hist = nil
 		for _, in := range incidents {
-			if in.T < p.From || in.T >= p.To || !isISP(in.Class) {
-				continue
+			if in.last < p.From || in.T >= p.To || !isISP(in.Class) || incidents[in.head].T != in.T {
+				continue // later pieces belong to the first one
 			}
-			sec := float64(in.Classes["isp"] + in.Classes["isp_core"])
-			if sec == 0 {
-				sec = float64(in.Seconds)
-			}
+			sec := in.sec
 			switch {
 			case sec < 10:
 				p.Durations[0]++
@@ -355,16 +445,12 @@ func BuildPeriods(st *store.Store, now time.Time, days []int, version string) (P
 
 	// Provider disruptions of the longest period, with the line status.
 	for _, in := range incidents {
-		if in.T < start.UnixMilli() || !isISP(in.Class) {
+		if in.last < start.UnixMilli() || !isISP(in.Class) || incidents[in.head].T != in.T {
 			continue
 		}
-		sec := float64(in.Classes["isp"] + in.Classes["isp_core"])
-		if sec == 0 {
-			sec = float64(in.Seconds)
-		}
-		row := IncidentRow{T: in.T, End: in.End, Sec: sec, Class: in.Class, Title: in.Title, Origin: in.Origin, Session: in.sid}
+		row := IncidentRow{T: in.T, End: in.end, Sec: in.sec, Class: in.Class, Title: in.Title, Origin: in.Origin, Session: in.sid}
 		worst := ""
-		for _, r := range DocsisAround(readings, in.T, in.End) {
+		for _, r := range DocsisAround(readings, in.T, in.end) {
 			if rank(r.Status) > rank(worst) {
 				worst = r.Status
 			}

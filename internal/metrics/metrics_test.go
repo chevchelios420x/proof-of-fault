@@ -49,3 +49,30 @@ func TestSummarizeLoss(t *testing.T) {
 		t.Fatalf("unexpected latency stats %+v", s)
 	}
 }
+
+func TestStatsMatchesSummarize(t *testing.T) {
+	var s Stats
+	var all []time.Duration
+	x := uint32(1)
+	for i := 0; i < 20000; i++ {
+		x = x*1664525 + 1013904223
+		d := time.Duration(5000+x%40000) * time.Microsecond
+		if i%50 == 0 {
+			d = time.Duration(x%4000) * time.Millisecond
+		}
+		if i%97 == 0 {
+			d = -1
+		}
+		all = append(all, d)
+		s.Add(d)
+	}
+	a, b := Summarize(all), s.Summary()
+	if a.Sent != b.Sent || a.Received != b.Received || a.MinMs != b.MinMs || a.MaxMs != b.MaxMs || math.Abs(a.JitterMs-b.JitterMs) > 1e-6 || math.Abs(a.AvgMs-b.AvgMs) > 1e-6 {
+		t.Fatalf("%+v\n%+v", a, b)
+	}
+	for _, p := range [][2]float64{{a.P50Ms, b.P50Ms}, {a.P95Ms, b.P95Ms}, {a.P99Ms, b.P99Ms}} {
+		if math.Abs(p[0]-p[1]) > 0.05+0.005*p[0] {
+			t.Errorf("percentile %v, want %v", p[1], p[0])
+		}
+	}
+}

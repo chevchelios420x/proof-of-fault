@@ -22,8 +22,8 @@ anderen Rechner oder dem Handy aus.
 
 | System | Datei |
 |---|---|
-| Windows 10/11 | [`build/bin/proof-of-fault-v0.21.0.exe`](build/bin/proof-of-fault-v0.21.0.exe) |
-| Linux (Ubuntu, x86-64) | [`build/bin/proof-of-fault-v0.21.0-linux-amd64`](build/bin/proof-of-fault-v0.21.0-linux-amd64) |
+| Windows 10/11 | [`build/bin/proof-of-fault-v0.22.0.exe`](build/bin/proof-of-fault-v0.22.0.exe) |
+| Linux (Ubuntu, x86-64) | [`build/bin/proof-of-fault-v0.22.0-linux-amd64`](build/bin/proof-of-fault-v0.22.0-linux-amd64) |
 
 Änderungen je Version: [RELEASES.md](RELEASES.md).
 
@@ -44,8 +44,8 @@ anderen Rechner oder dem Handy aus.
 ### Linux (Ubuntu-VM, 24/7)
 
 ```
-chmod +x proof-of-fault-v0.21.0-linux-amd64
-./proof-of-fault-v0.21.0-linux-amd64          # als normaler Benutzer, nicht mit sudo
+chmod +x proof-of-fault-v0.22.0-linux-amd64
+./proof-of-fault-v0.22.0-linux-amd64          # als normaler Benutzer, nicht mit sudo
 ```
 
 Der erste Start kopiert das Programm nach `~/.local/bin/proof-of-fault`, legt einen
@@ -70,8 +70,10 @@ Ubuntu Standard). Fehlt die Freigabe, meldet das Programm den einmaligen
 
 ### Messen
 
-1. Ziel eingeben (z. B. `1.1.1.1`) → **Überwachung starten**. Unter ⚙ → Komfort
-   „Nach einem Neustart … fortsetzen“ einschalten, dann misst der Dienst lückenlos.
+1. Ziel eingeben (z. B. `1.1.1.1`) → **Überwachung starten**. Eine
+   laufende Messung wird nach Neustart, Update oder Absturz des Dienstes automatisch
+   fortgesetzt, bis du sie stoppst. Dauermessungen werden täglich um Mitternacht in
+   eine neue Messung geteilt (ohne Lücke), damit Verlauf und Berichte schnell bleiben.
 2. In der Route-Tabelle kann jeder Hop per Häkchen als eigene Linie in den
    Latenzverlauf aufgenommen werden; Zone und Name sind je Hop einstellbar.
    Unter „Weitere Messpunkte“ lassen sich zusätzliche Geräte/Adressen eintragen.
@@ -98,8 +100,9 @@ der [Breitbandmessung](https://breitbandmessung.de); dieser Bericht belegt
 **Export (.pof)** enthält eine komplette Messung (alle Rohdaten, Ereignisse,
 Störungen, Routen, Leitungswerte) als ZIP mit SHA-256-Prüfsummen. **Messung
 importieren** liest sie auf jedem anderen proof-of-fault wieder ein – Windows ↔
-Linux – und wertet sie dort genauso aus (auch im Nachweis-Bericht). Veränderte
-Dateien werden beim Import abgelehnt.
+Linux – und wertet sie dort genauso aus (auch im Nachweis-Bericht). Beschädigte
+Dateien werden an der Prüfsumme erkannt und abgelehnt. Gegen absichtliche Fälschung
+schützt die Prüfsumme nicht: Wer die Datei ändert, kann auch sie neu berechnen.
 
 **Ereignisprotokoll und Diagnose:** Jede Messsekunde wird über alle Messpunkte
 gemeinsam ausgewertet. Paketverluste und Latenzspitzen werden mit Zeit, Dauer und
@@ -116,7 +119,7 @@ dienen als Ausweichziele – so unterscheidet die App „nur das Ziel war weg“
 
 **Einstellungen (⚙):** Schwellwerte für Latenzspitzen je Zone, Ausfall-Grenze,
 Timeout, Signaltöne je Zone und bei Routenwechsel, Farbschema (hell/dunkel/automatisch), Standby-Sperre während der Messung,
-automatisches Fortsetzen beim Start und automatisches Löschen alter Messungen.
+Messen bei jedem Dienststart und automatisches Löschen alter Messungen.
 
 **Kabelanschluss (DOCSIS):** Bei Anschlussart „Kabel (DOCSIS)“ liest die App die
 Leitungswerte der FRITZ!Box (Pegel, SNR/MER, Fehlerzähler) beim Start, im Intervall
@@ -125,7 +128,8 @@ und bei jeder Störung mit. Login und Auswertung basieren auf
 
 Tipps für belastbare Nachweise: Den PC **per LAN-Kabel** anschließen (sonst sieht der
 Provider WLAN als Ursache). Mehrere Stunden bis Tage messen und den Energiesparmodus
-bzw. Standby deaktivieren.
+bzw. Standby deaktivieren. Zeiten im Standby zählen weder als Ausfall noch als
+gemessene Zeit.
 
 ## Wo liegen die Daten?
 
@@ -141,7 +145,7 @@ bzw. Standby deaktivieren.
 - `cert.pem`/`key.pem`: selbst signiertes Zertifikat (nur bei HTTPS).
 - `secret.key` (Linux): Schlüssel für das gespeicherte FRITZ!Box-Kennwort; unter
   Windows schützt DPAPI das Kennwort.
-- `proof-of-fault.log`: Protokoll des Dienstes.
+- `proof-of-fault.log`: Protokoll des Dienstes (auch Abstürze).
 
 Größe grob 10–15 MB pro Tag bei 3 Messpunkten; jeder zusätzliche Messpunkt etwa ein
 Drittel mehr (Schätzung).

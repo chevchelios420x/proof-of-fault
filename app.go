@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"time"
 
 	"github.com/chevchelios420x/proof-of-fault/internal/config"
@@ -48,12 +49,31 @@ func (a *App) startup(ctx context.Context) {
 	}
 	a.monitor = monitor.New(p, st, a.emit)
 
-	cfg := a.monitor.Settings()
-	if cfg.RetentionDays > 0 {
-		st.DeleteSessionsBefore(time.Now().AddDate(0, 0, -cfg.RetentionDays))
+	go a.retention(ctx)
+	target := st.Resume() // still running when the service was stopped
+	if cfg := a.monitor.Settings(); target == "" && cfg.AutoStart {
+		target = cfg.LastTarget
 	}
-	if cfg.AutoStart && cfg.LastTarget != "" {
-		a.monitor.Start(cfg.LastTarget)
+	if target != "" {
+		log.Printf("Messung zu %s wird fortgesetzt", target)
+		a.monitor.Resume(target)
+	}
+}
+
+// retention deletes old measurements (if wanted) at the start and then
+// every hour, because the service runs for months.
+func (a *App) retention(ctx context.Context) {
+	for {
+		if days := a.monitor.Settings().RetentionDays; days > 0 {
+			if n, err := a.store.DeleteSessionsBefore(time.Now().AddDate(0, 0, -days)); err != nil || n > 0 {
+				log.Printf("%d Messungen älter als %d Tage gelöscht (Fehler: %v)", n, days, err)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Hour):
+		}
 	}
 }
 
@@ -202,9 +222,10 @@ func (a *App) StartMonitoring(target string) error {
 	return a.monitor.Start(target)
 }
 
-// StopMonitoring ends the running session.
+// StopMonitoring ends the running session; it stays stopped after a restart.
 func (a *App) StopMonitoring() {
 	if a.monitor != nil {
+		defer a.store.SetResume("")
 		a.monitor.Stop()
 	}
 }
@@ -303,7 +324,7 @@ func (a *App) GetSession(id int64) (SessionData, error) {
 	if err := a.ready(); err != nil {
 		return SessionData{}, err
 	}
-	r, s, _, err := report.Build(a.store, id)
+	r, s, err := report.Build(a.store, id, false)
 	return SessionData{Report: r, Series: s}, err
 }
 
@@ -334,16 +355,20 @@ func (a *App) export(w io.Writer, id int64, format string) error {
 	if format == "pof" {
 		return a.store.ExportSession(w, id, "proof-of-fault v"+Version)
 	}
-	r, series, samples, err := report.Build(a.store, id)
-	if err != nil {
-		return err
-	}
 	switch format {
 	case "csv":
-		return report.WriteCSV(w, samples)
+		return report.WriteCSV(w, a.store, id)
 	case "events":
-		return report.WriteEventsCSV(w, r.Events)
+		evs, err := a.store.Events(id)
+		if err != nil {
+			return err
+		}
+		return report.WriteEventsCSV(w, evs)
 	case "html":
+		r, series, err := report.Build(a.store, id, true)
+		if err != nil {
+			return err
+		}
 		return report.WriteHTML(w, r, series)
 	}
 	return fmt.Errorf("unbekanntes Format %q", format)
@@ -385,9 +410,18 @@ func (a *App) GetRecent(id int64, minutes int) ([]LivePoint, error) {
 	if minutes <= 0 || minutes > 24*60 {
 		minutes = 90
 	}
-	ss, err := a.store.SamplesSince(id, time.Now().Add(-time.Duration(minutes)*time.Minute).UnixMilli())
+	since := time.Now().Add(-time.Duration(minutes) * time.Minute).UnixMilli()
+	ss, err := a.store.SamplesSince(id, since)
 	if err != nil {
 		return nil, err
+	}
+	// Just split at midnight: the minutes before are in the previous session.
+	if info, err := a.store.Session(id); err == nil && info.StartedAt > since {
+		if prev := a.store.PreviousSession(id); prev != 0 {
+			if before, err := a.store.SamplesSince(prev, since); err == nil {
+				ss = append(before, ss...)
+			}
+		}
 	}
 	out := make([]LivePoint, len(ss))
 	for i, s := range ss {

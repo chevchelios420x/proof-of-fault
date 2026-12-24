@@ -11,6 +11,7 @@ import (
 var errNoService = errors.New("Autostart ist auf diesem System noch nicht umgesetzt – bitte `proof-of-fault run` selbst starten")
 
 func serviceInstalled() bool  { return false }
+func lockFile(*os.File) error { return nil }
 func installService() error   { return errNoService }
 func startService() error     { return errNoService }
 func stopServiceManager()     {}

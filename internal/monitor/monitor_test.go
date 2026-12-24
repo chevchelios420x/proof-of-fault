@@ -21,15 +21,18 @@ func newTestRunner(t *testing.T) *runner {
 	return newRunner(m, 1, reps[2].Addr, nil, reps)
 }
 
-// feed sends one second of results: ok[i] tells whether zone i answered.
+// feed judges one second: ok[i] tells whether zone i answered.
 func feed(r *runner, at time.Time, ok ...bool) {
+	r.seq++
+	t := &tick{seq: r.seq, at: at, result: map[string]time.Duration{}}
 	for i, z := range path.Zones {
-		rtt := 10 * time.Millisecond
+		t.order = append(t.order, series{key: string(z), zone: z, ttl: i + 1, label: string(z)})
+		t.result[string(z)] = 10 * time.Millisecond
 		if !ok[i] {
-			rtt = -1
+			t.result[string(z)] = -1
 		}
-		r.handle(result{zone: string(z), at: at, rtt: rtt})
 	}
+	r.finishTick(t)
 }
 
 func TestOutageAttribution(t *testing.T) {
@@ -286,5 +289,113 @@ func TestAcceptPath(t *testing.T) {
 	}
 	if !acceptPath(nil, cut, dst) {
 		t.Error("first path is always accepted")
+	}
+}
+
+func outages(t *testing.T, r *runner) []store.Outage {
+	o, err := r.m.store.Outages(r.sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+// An outage seen by the zones one second apart is one outage, not three.
+func TestOutageIsNotFragmented(t *testing.T) {
+	r := newTestRunner(t)
+	t0, n := time.Now(), 0
+	run := func(times int, ok ...bool) {
+		for i := 0; i < times; i++ {
+			feed(r, t0.Add(time.Duration(n)*time.Second), ok...)
+			n++
+		}
+	}
+	run(5, true, true, true)
+	run(1, true, true, false)
+	run(6, true, false, false)
+	run(1, true, true, false)
+	run(5, true, true, true)
+	if o := outages(t, r); len(o) != 1 || o[0].Zone != "ISP_EDGE" || o[0].Seconds != 8 {
+		t.Fatalf("%+v", o)
+	}
+	// The cause really moves: provider down, then also the home router.
+	run(6, true, false, false)
+	run(6, false, false, false)
+	run(3, true, true, true)
+	if o := outages(t, r); len(o) != 3 || o[1].Seconds != 6 || o[2].Zone != "LAN" || o[2].Seconds != 6 {
+		t.Fatalf("%+v", o)
+	}
+}
+
+func TestStandbyIsNoOutage(t *testing.T) {
+	r := newTestRunner(t)
+	t0 := time.Now()
+	r.checkGap(t0)
+	for i := 0; i < 8; i++ {
+		feed(r, t0.Add(time.Duration(i)*time.Second), true, i < 3, i < 3)
+	}
+	// Sent just before the standby, never answered:
+	r.seq++
+	r.ticks[r.seq], r.nextSeq = &tick{seq: r.seq, at: t0.Add(8 * time.Second)}, r.seq
+	wake := t0.Add(time.Hour)
+	r.checkGap(wake)
+	feed(r, wake.Add(time.Second), false, false, false) // network not back yet
+	feed(r, wake.Add(2*time.Second), false, false, false)
+	for i := 3; i < 8; i++ {
+		feed(r, wake.Add(time.Duration(i)*time.Second), true, true, true)
+	}
+	if o := outages(t, r); len(o) != 1 || o[0].Seconds != 5 {
+		t.Fatalf("outages %+v", o)
+	}
+	ins, _ := r.m.store.Incidents(r.sid)
+	if len(ins) != 1 || ins[0].Seconds != 5 {
+		t.Fatalf("incidents %+v", ins)
+	}
+	if ss, _ := r.m.store.Samples(r.sid); len(ss) != 3*(8+5) {
+		t.Fatalf("%d samples", len(ss))
+	}
+}
+
+func TestDailySplit(t *testing.T) {
+	r := newTestRunner(t)
+	mid := time.Date(2026, 3, 2, 0, 0, 0, 0, time.Local)
+	r.target, r.started = "example.org", mid.Add(-10*time.Hour)
+	r.sid, _ = r.m.store.CreateSession(r.target, "192.0.2.1", nil, r.started)
+	r.m.store.SetSessionNote(r.sid, "LAN-Kabel")
+	old := r.sid
+	for i := -10; i < 10; i++ { // outage from 5 s before to 5 s after midnight
+		up := i < -5 || i >= 5
+		feed(r, mid.Add(time.Duration(i)*time.Second), true, up, up)
+	}
+	if r.sid == old {
+		t.Fatal("not split")
+	}
+	a, _ := r.m.store.Session(old)
+	b, _ := r.m.store.Session(r.sid)
+	if a.EndedAt != mid.UnixMilli() || b.StartedAt != mid.UnixMilli() || b.Note != "LAN-Kabel" || r.m.store.PreviousSession(r.sid) != old {
+		t.Fatalf("%+v\n%+v", a, b)
+	}
+	for _, id := range []int64{old, r.sid} {
+		o, _ := r.m.store.Outages(id)
+		ss, _ := r.m.store.Samples(id)
+		if len(o) != 1 || o[0].Seconds != 5 || len(ss) != 30 {
+			t.Fatalf("#%d: %+v, %d samples", id, o, len(ss))
+		}
+	}
+	if st := r.m.Status(); st.SessionID != r.sid || st.Continues != old {
+		t.Fatalf("%+v", st)
+	}
+}
+
+// Probes still under way when the measurement is stopped are no losses.
+func TestStopIsNoLoss(t *testing.T) {
+	r := newTestRunner(t)
+	feed(r, time.Now(), true, true, true)
+	r.seq++
+	r.ticks[r.seq], r.nextSeq = &tick{seq: r.seq, at: time.Now(), order: []series{{key: "WAN", zone: path.WAN, ttl: targetTTL}}}, r.seq
+	r.drainTicks(true)
+	r.closeEpisodes(r.seq, true)
+	if evs, _ := r.m.store.Events(r.sid); len(evs) != 0 {
+		t.Fatalf("%+v", evs)
 	}
 }

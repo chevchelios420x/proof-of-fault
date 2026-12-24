@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -39,6 +40,10 @@ func serviceInstalled() bool {
 	defer k.Close()
 	v, _, err := k.GetStringValue(runValue)
 	return err == nil && v == runCommand()
+}
+
+func lockFile(f *os.File) error {
+	return windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, new(windows.Overlapped))
 }
 
 func runCommand() string { return `"` + installedExe() + `" run` }
@@ -139,7 +144,7 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.Create(dst)
+	out, err := os.Create(dst + ".new")
 	if err != nil {
 		return err
 	}
@@ -147,5 +152,21 @@ func copyFile(src, dst string) error {
 		out.Close()
 		return err
 	}
-	return out.Close()
+	if err := out.Close(); err != nil {
+		return err
+	}
+	// The previous process may still be finishing (it waits for pings under
+	// way). A program in use cannot be replaced, but it can be renamed.
+	for i := 0; i < 40; i++ {
+		if err = os.Rename(dst+".new", dst); err == nil {
+			os.Remove(dst + ".old")
+			return nil
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	os.Remove(dst + ".old")
+	if err := os.Rename(dst, dst+".old"); err != nil {
+		return err
+	}
+	return os.Rename(dst+".new", dst)
 }

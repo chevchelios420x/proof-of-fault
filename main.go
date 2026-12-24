@@ -10,10 +10,12 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -64,6 +66,7 @@ func main() {
 	if err != nil {
 		fail(err.Error())
 	}
+	old := *cfg // how a running service can be reached
 	if *listen != "" || *useTLS != "" {
 		if *listen != "" {
 			cfg.Listen = *listen
@@ -71,18 +74,19 @@ func main() {
 		if *useTLS != "" {
 			cfg.TLS = *useTLS == "true" || *useTLS == "1"
 		}
-		if err := cfg.save(dir); err != nil {
-			fail(err.Error())
-		}
 	}
 
 	switch cmd {
 	case "run":
+		if err := cfg.save(dir); err != nil {
+			fail(err.Error())
+		}
 		if err := run(dir, cfg); err != nil {
+			log.Printf("Fehler: %v", err)
 			fail(err.Error())
 		}
 	case "", "install":
-		launch(dir, cfg, cmd == "install")
+		launch(dir, &old, cfg, cmd == "install")
 	case "uninstall":
 		stopRunning(cfg)
 		if err := uninstallService(); err != nil {
@@ -97,12 +101,18 @@ func main() {
 		}
 		say(statusText(cfg, state))
 	case "new-key":
+		v, _ := runningVersion(cfg)
+		stopRunning(cfg) // needs the old key
 		cfg.Token = newUUID()
 		if err := cfg.save(dir); err != nil {
 			fail(err.Error())
 		}
-		stopRunning(cfg)
-		startService()
+		if v != "" {
+			if err := startService(); err != nil {
+				fail("Dienst starten: " + err.Error())
+			}
+			waitRunning(cfg)
+		}
 		say("Neuer Zugangsschlüssel: " + cfg.Token)
 	case "help", "-h", "--help":
 		say(usage)
@@ -133,6 +143,22 @@ func run(dir string, cfg *agentConfig) error {
 		defer f.Close()
 	}
 	log.Printf("proof-of-fault v%s startet", Version)
+	if f, err := os.OpenFile(filepath.Join(dir, "proof-of-fault.log"), os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		debug.SetCrashOutput(f, debug.CrashOptions{}) // on Windows a crash would leave no trace
+		f.Close()
+	}
+	// Occupy lock and port before touching the database: a second instance
+	// must not end the measurement of the first one.
+	unlock, err := lockDir(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("Webserver %s: %w", cfg.Listen, err)
+	}
+	defer ln.Close()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
@@ -148,7 +174,27 @@ func run(dir string, cfg *agentConfig) error {
 		return err
 	}
 	s := newServer(app, cfg, h, ui, cancel)
-	return serve(ctx, s, cfg, dir)
+	return serve(ctx, s, ln, cfg, dir)
+}
+
+// lockDir makes sure that only one process uses the data directory. After an
+// update the previous process may need a few seconds to finish.
+func lockDir(dir string) (func(), error) {
+	f, err := os.OpenFile(filepath.Join(dir, "service.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for i := 0; ; i++ {
+		err := lockFile(f)
+		if err == nil {
+			return func() { f.Close() }, nil
+		}
+		if i == 40 {
+			f.Close()
+			return nil, fmt.Errorf("proof-of-fault läuft bereits mit dem Datenverzeichnis %s (%w)", dir, err)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 func openLog(dir string) (*os.File, error) {
@@ -200,16 +246,56 @@ func stopRunning(cfg *agentConfig) {
 	}
 }
 
+// waitRunning waits until this version answers at the configured address.
+func waitRunning(cfg *agentConfig) bool {
+	for i := 0; i < 100; i++ {
+		time.Sleep(200 * time.Millisecond)
+		if v, _ := runningVersion(cfg); v == Version {
+			return true
+		}
+	}
+	return false
+}
+
+// callService calls an App function of the running service.
+func callService(cfg *agentConfig, name, args string, result any) error {
+	req, err := http.NewRequest(http.MethodPost, strings.TrimSuffix(cfg.URL(""), "/")+"/api/call/"+name, strings.NewReader(args))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	req.Header.Set("X-POF", "1")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return json.NewDecoder(resp.Body).Decode(&struct{ Result any }{result})
+}
+
+type serviceStatus struct{ State, Target string }
+
 // launch is the double-click / install path: make sure the service of this
 // version is installed and running, then open the web interface.
-func launch(dir string, cfg *agentConfig, force bool) {
-	v, err := runningVersion(cfg)
-	if err != nil && v == "" && strings.Contains(err.Error(), "belegt") {
+func launch(dir string, old, cfg *agentConfig, force bool) {
+	v, err := runningVersion(old)
+	if *old != *cfg {
+		force = true
+		if w, e := runningVersion(cfg); w == "" {
+			err = e // the new address must be free
+		}
+	}
+	if err != nil && strings.Contains(err.Error(), "belegt") {
 		fail(err.Error() + ". Anderen Port wählen: proof-of-fault install -listen 127.0.0.1:8444")
 	}
 	if v != Version || force || !serviceInstalled() {
+		var before serviceStatus
+		callService(old, "GetStatus", "[]", &before)
 		if v != "" {
-			stopRunning(cfg)
+			stopRunning(old)
+		}
+		if err := cfg.save(dir); err != nil {
+			fail(err.Error())
 		}
 		if err := installService(); err != nil {
 			fail("Dienst einrichten: " + err.Error())
@@ -217,14 +303,14 @@ func launch(dir string, cfg *agentConfig, force bool) {
 		if err := startService(); err != nil {
 			fail("Dienst starten: " + err.Error())
 		}
-		ok := false
-		for i := 0; i < 50 && !ok; i++ {
-			time.Sleep(200 * time.Millisecond)
-			v, _ = runningVersion(cfg)
-			ok = v == Version
-		}
-		if !ok {
+		if !waitRunning(cfg) {
 			fail("Der Dienst startet nicht. Details im Protokoll: " + filepath.Join(dir, "proof-of-fault.log"))
+		}
+		// Versions up to 0.21 do not remember that a measurement was running.
+		var after serviceStatus
+		if before.State == "running" && callService(cfg, "GetStatus", "[]", &after) == nil && after.State == "idle" {
+			args, _ := json.Marshal([]string{before.Target})
+			callService(cfg, "StartMonitoring", string(args), nil)
 		}
 	}
 	url := cfg.URL(cfg.Token)

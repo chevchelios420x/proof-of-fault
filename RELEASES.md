@@ -6,6 +6,50 @@ Fehlerbehebungen PATCH. Die Version steht in `VERSION`; die Windows-EXE liegt al
 `build/bin/proof-of-fault-vX.Y.Z.exe` im Repo und wird mit
 `scripts/build-windows.sh` gebaut.
 
+## v0.22.0 – 2026-12-24
+
+Schwerpunkt Stabilität für Messungen rund um die Uhr. **Wichtig:** Berichte aus
+v0.21.0 können Ausfälle falsch zählen (siehe „Auswertung“). Vor einer Meldung den
+Bericht neu erstellen.
+
+**Messung läuft durch**
+
+- Nach Neustart von PC/VM, Update oder Absturz wird die laufende Messung automatisch
+  fortgesetzt. Bisher blieb sie ohne die Option „fortsetzen“ stehen, und auch mit ihr,
+  wenn das Netz beim Start noch nicht bereit war. Startet der Dienst mitten in einem
+  Ausfall, misst er mit der zuletzt bekannten Route weiter.
+- Abgebrochene Messungen enden beim letzten Messwert. Bisher galten sie für immer als
+  laufend, Dauer und Ausfallzeit wuchsen weiter.
+- Lange Auswertungen halten die laufende Messung nicht mehr an (bisher bis 20 s Lücke).
+- Volle Platte: Messwerte werden zurückgehalten, nachgetragen und die Oberfläche warnt.
+  Bisher gingen sie ohne Hinweis verloren.
+- Dauermessungen werden um Mitternacht ohne Lücke in eine neue Messung geteilt. So
+  bleiben sie schnell auswertbar, und das Löschen alter Messungen wirkt auch im
+  Dauerbetrieb (jetzt stündlich statt nur beim Start).
+
+**Auswertung**
+
+- Standby zählt nicht mehr als Ausfall.
+- Ein Ausfall wird als ein Ausfall protokolliert, statt in mehrere mit wechselnder
+  Zone (WAN/ISP_EDGE) zu zerfallen.
+- Nachweis-Bericht: Störungen über 15 Minuten oder über Mitternacht zählen einmal.
+  Überschneiden sich Messungen, zählt jeder Zeitraum nur einmal.
+- Beim Stoppen werden noch offene Pings nicht mehr als Verlust gewertet.
+- Doppelter Import derselben Messung wird abgelehnt.
+
+**Bedienung und Dienst**
+
+- Hinweis, wenn die Verbindung zum Dienst abreißt; danach verbindet sich die Seite
+  selbst neu und lädt nach einem Update die neue Oberfläche.
+- Mehr als fünf Tabs gleichzeitig blockieren die Oberfläche unter Windows nicht mehr.
+- `new-key` funktioniert unter Windows (bisher galt der alte Schlüssel weiter).
+- Update unter Windows scheitert nicht mehr, wenn der alte Dienst noch beendet wird.
+- Erneutes Starten der heruntergeladenen Datei unter Linux unterbricht die Messung nicht.
+- Ein zweiter Start legt keine leeren Messungen mehr an.
+- Export und Import großer Messungen brauchen kaum noch Arbeitsspeicher (30 Tage:
+  Verlauf öffnen 13 s statt 52 s, 0,2 GB statt 4,9 GB). Sehr lange Messungen
+  werden im Diagramm ausgedünnt, Spitzen und Verluste bleiben sichtbar.
+
 ## v0.21.0 – 2026-10-20
 
 - **Weboberfläche statt Desktop-Fenster, für Windows und Linux gleich.** Das Programm

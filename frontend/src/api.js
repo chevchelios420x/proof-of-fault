@@ -118,36 +118,95 @@ export async function CheckAuth() {
   return res.ok
 }
 
-// Events: one EventSource shared by all listeners; reconnects by itself.
+// Live events. Browsers allow only six HTTP/1.1 connections per server, so
+// with an event stream per tab the sixth tab would hang. All tabs of a
+// browser therefore share one stream: the tab holding the lock receives it
+// and passes the events on; if it is closed, another tab takes over.
+const EVENTS = ['status', 'path', 'samples', 'stats', 'outage', 'event', 'incident', 'realloss', 'docsis']
 const listeners = {}
+const channel = navigator.locks && window.BroadcastChannel ? new BroadcastChannel('pof-events') : null
 let source = null
+let wasOpen = false
+let connected = null // null = not known yet
+let lastSeen = Date.now()
+let retry = null
+let started = false
 let onReconnect = () => {}
+let onConnection = () => {}
 export function setReconnectHandler(fn) { onReconnect = fn }
+export function setConnectionHandler(fn) { onConnection = fn }
 
-function connect() {
-  if (source) return
-  source = new EventSource('/api/events')
-  let opened = false
-  source.onopen = () => {
-    if (opened) onReconnect()
-    opened = true
+function deliver(ev, data) {
+  lastSeen = Date.now()
+  if (ev === 'conn') {
+    const again = data && connected === false
+    if (data !== connected) onConnection(data)
+    connected = data
+    if (again) onReconnect()
+    return
   }
-  for (const ev of Object.keys(listeners)) attach(ev)
+  for (const f of listeners[ev] || []) f(data)
 }
 
-function attach(ev) {
-  source.addEventListener(ev, (m) => {
-    let data
-    try { data = JSON.parse(m.data) } catch { return }
-    for (const f of listeners[ev] || []) f(data)
-  })
+function publish(ev, data) {
+  deliver(ev, data)
+  channel?.postMessage([ev, data])
+}
+
+function open() {
+  clearTimeout(retry)
+  source?.close()
+  source = new EventSource('/api/events')
+  source.onopen = () => publish('conn', true)
+  source.onerror = () => {
+    publish('conn', false)
+    if (source.readyState !== EventSource.CLOSED) return // reconnects by itself
+    retry = setTimeout(async () => {
+      try {
+        const res = await fetch('/api/auth', { credentials: 'same-origin' })
+        if (res.status === 401) return onUnauth()
+      } catch {}
+      open()
+    }, 3000)
+  }
+  source.addEventListener('alive', () => publish('alive', 0))
+  for (const ev of EVENTS) {
+    source.addEventListener(ev, (m) => {
+      let data
+      try { data = JSON.parse(m.data) } catch { return }
+      publish(ev, data)
+    })
+  }
+}
+
+// Reconnect is called after logging in again.
+export function Reconnect() {
+  if (source) open()
+  else channel?.postMessage(['open', 0])
+}
+
+function start() {
+  if (started) return
+  started = true
+  if (channel) {
+    channel.onmessage = ({ data: [ev, data] }) => {
+      if (ev === 'open') return source && open()
+      if (ev === 'hello') return source && connected !== null && channel.postMessage(['conn', connected])
+      deliver(ev, data)
+    }
+    channel.postMessage(['hello', 0])
+    navigator.locks.request('pof-events', () => { open(); return new Promise(() => {}) })
+  } else open()
+  // The service sends a sign of life every 20 s; without it the connection
+  // is dead even if the browser has not noticed (e.g. after standby).
+  setInterval(() => {
+    if (Date.now() - lastSeen < 50000) return
+    lastSeen = Date.now()
+    if (source) { publish('conn', false); open() } else deliver('conn', false)
+  }, 5000)
 }
 
 export function EventsOn(ev, f) {
-  if (!listeners[ev]) {
-    listeners[ev] = []
-    if (source) attach(ev)
-  }
-  listeners[ev].push(f)
-  connect()
+  (listeners[ev] ||= []).push(f)
+  start()
 }

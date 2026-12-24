@@ -10,6 +10,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // On Linux the service is a systemd user unit: no root needed. "Linger"
@@ -28,12 +29,13 @@ func unitPath() string {
 }
 
 func serviceInstalled() bool {
-	_, err := os.Stat(unitPath())
-	if err != nil {
-		return false
-	}
-	self, _ := os.Executable()
-	return sameFile(self, installedExe())
+	_, err1 := os.Stat(unitPath())
+	_, err2 := os.Stat(installedExe())
+	return err1 == nil && err2 == nil
+}
+
+func lockFile(f *os.File) error {
+	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 }
 
 func installService() error {

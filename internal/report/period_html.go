@@ -114,7 +114,7 @@ func verdict(r PeriodReport) template.HTML {
 		parts = append(parts, "Es wurden <b>keine Störungen</b> festgestellt, die dem Anbieter zuzuordnen sind.")
 	} else {
 		parts = append(parts, fmt.Sprintf("Dabei traten <b>%d Störungen</b> auf, die dem Anbieter zuzuordnen sind (Heimnetz und Router funktionierten, die Verbindung brach erst beim bzw. hinter dem Anbieter ab), zusammen <b>%s</b>, die längste %s. Betroffen waren <b>%d von %d Tagen</b>; %d Störungen dauerten eine Minute oder länger.",
-			p.Total.ISP.N, fmtDur(p.Total.ISP.Sec), fmtDur(p.Total.ISP.MaxSec), p.DaysWithISP, len(p.Buckets), p.Total.ISPLong))
+			p.Total.ISP.N, fmtDur(p.Total.ISP.Sec), fmtDur(p.Total.ISP.MaxSec), p.DaysWithISP, p.DaysMeasured, p.Total.ISPLong))
 		parts = append(parts, fmt.Sprintf("Die Verfügbarkeit der Anbieterstrecke lag damit bei <b>%s</b> der gemessenen Zeit.", pct(p.Total.Availability(), 3)))
 	}
 	if p.Total.Home.N == 0 {
@@ -240,7 +240,7 @@ small,.muted{color:#666}.mono{font-family:Consolas,monospace;font-size:11px;word
 <tr><td>davon 1 Minute oder länger</td>{{range .Periods}}<td>{{.Total.ISPLong}}</td>{{end}}</tr>
 <tr><td>Gesamtdauer der Störungen</td>{{range .Periods}}<td>{{dur .Total.ISP.Sec}}</td>{{end}}</tr>
 <tr><td>längste Störung</td>{{range .Periods}}<td>{{dur .Total.ISP.MaxSec}}</td>{{end}}</tr>
-<tr><td>{{if eq (index .Periods 0).Days 1}}Stunden/Tage{{else}}Tage{{end}} mit Störung</td>{{range .Periods}}<td>{{.DaysWithISP}} von {{len .Buckets}}</td>{{end}}</tr>
+<tr><td>{{if eq (index .Periods 0).Days 1}}Stunden/Tage{{else}}Tage{{end}} mit Störung (von gemessenen)</td>{{range .Periods}}<td>{{.DaysWithISP}} von {{.DaysMeasured}}</td>{{end}}</tr>
 <tr><td><b>Verfügbarkeit Anbieterstrecke</b> (gemessene Zeit ohne Anbieter-Störung)</td>{{range .Periods}}<td><b>{{if .Total.MeasuredSec}}{{pct .Total.Availability 3}}{{else}}–{{end}}</b></td>{{end}}</tr>
 <tr><td>Dauerverteilung: &lt;10 s / &lt;1 min / &lt;10 min / länger</td>{{range .Periods}}<td>{{index .Durations 0}} / {{index .Durations 1}} / {{index .Durations 2}} / {{index .Durations 3}}</td>{{end}}</tr>
 <tr><td>Paketverlust Heimnetz (Router)</td>{{range .Periods}}<td>{{loss .Total "LAN"}}</td>{{end}}</tr>
@@ -295,5 +295,6 @@ small,.muted{color:#666}.mono{font-family:Consolas,monospace;font-size:11px;word
 <tr><th>Messung</th><th>Ziel</th><th>Beginn</th><th>Ende</th><th style="text-align:left">Kommentar</th></tr>
 {{range .Sessions}}<tr><td>#{{.ID}}</td><td>{{.Target}}</td><td>{{ts .StartedAt}}</td><td>{{if .EndedAt}}{{ts .EndedAt}}{{else}}läuft{{end}}</td><td style="text-align:left">{{.Note}}</td></tr>{{end}}
 </table>
-<p class="muted">Prüfsumme (SHA-256) der ausgewerteten Kennzahlen und der Störungsliste:<br><span class="mono">{{.DataSHA256}}</span></p>
+{{if .Overlaps}}<p class="muted">{{.Overlaps}} Messung(en) überschneiden sich zeitlich mit einer anderen. Jeder Zeitraum wurde nur einmal gezählt; es gilt die zuerst begonnene Messung.</p>
+{{end}}<p class="muted">Prüfsumme (SHA-256) der ausgewerteten Kennzahlen und der Störungsliste:<br><span class="mono">{{.DataSHA256}}</span></p>
 </body></html>`))

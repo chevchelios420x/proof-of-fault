@@ -275,10 +275,10 @@
         <h3>Komfort</h3>
         <label class="check"><input type="checkbox" bind:checked={s.preventSleep} /> Standby verhindern, solange gemessen wird
           <Help align="left" text="Hält den PC während einer Messung wach (der Bildschirm darf trotzdem ausgehen). Sonst unterbricht der Energiesparmodus die Messung und es entstehen Lücken im Nachweis." /></label>
-        <label class="check"><input type="checkbox" bind:checked={s.autoStart} /> Nach einem Neustart des Dienstes die letzte Messung automatisch fortsetzen
-          <Help align="left" text={'Der Dienst läuft im Hintergrund weiter, auch wenn kein Browser offen ist. Mit dieser Option startet er nach einem Neustart (PC/VM, Update) sofort wieder eine Messung zum zuletzt verwendeten Ziel' + (s.lastTarget ? ' (' + s.lastTarget + ')' : '') + ' – empfohlen für lückenlose Nachweise.'} /></label>
+        <label class="check"><input type="checkbox" bind:checked={s.autoStart} /> Beim Start des Dienstes immer messen, auch wenn zuletzt gestoppt wurde
+          <Help align="left" text={'Der Dienst läuft im Hintergrund weiter, auch wenn kein Browser offen ist. Eine laufende Messung wird nach einem Neustart (PC/VM, Update, Absturz) immer automatisch fortgesetzt. Mit dieser Option startet der Dienst auch dann eine Messung zum zuletzt verwendeten Ziel, wenn sie vorher von Hand gestoppt wurde' + (s.lastTarget ? ' (' + s.lastTarget + ')' : '') + '.'} /></label>
         <label class="row">Alte Messungen automatisch löschen nach … Tagen
-          <span><input type="number" min="0" bind:value={s.retentionDays} /><Help align="right" text="Beendete Messungen, die älter sind, werden beim Start der App gelöscht, damit die Datenbank nicht unbegrenzt wächst. 0 = nie löschen." /></span>
+          <span><input type="number" min="0" bind:value={s.retentionDays} /><Help align="right" text="Beendete Messungen, die älter sind, werden stündlich gelöscht, damit die Datenbank nicht unbegrenzt wächst. Lange Messungen werden täglich um Mitternacht geteilt, damit das auch bei Dauerbetrieb wirkt. 0 = nie löschen." /></span>
         </label>
       </section>
       {#if err}<p class="err">{err}</p>{/if}

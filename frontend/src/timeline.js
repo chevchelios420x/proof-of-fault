@@ -24,6 +24,15 @@ export class Timeline {
     this.ys[key][i] = rttMs < 0 ? null : rttMs
   }
 
+  // trim limits the live timeline (one entry per second) to the last day.
+  trim(max = 26 * 3600) {
+    if (this.xs.length < max + 3600) return
+    const n = this.xs.length - max
+    this.xs = this.xs.slice(n)
+    for (const k in this.ys) this.ys[k] = this.ys[k].slice(n)
+    this.index = new Map(this.xs.map((x, i) => [x, i]))
+  }
+
   loadSeries(series) {
     this.reset()
     const all = []

@@ -7,8 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
+	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/chevchelios420x/proof-of-fault/internal/config"
@@ -63,20 +64,60 @@ type Series struct {
 	RTTMs []float64 `json:"rtt"` // -1 = loss
 }
 
-// Build evaluates a session.
-func Build(st *store.Store, id int64) (Report, []Series, []store.Sample, error) {
+// maxSeriesPoints limits the chart data of one series. A day is delivered
+// completely, longer measurements are thinned out.
+const maxSeriesPoints = 100_000
+
+// collector evaluates the samples of one series.
+type collector struct {
+	rtts   []time.Duration // zones only
+	peaks  []Peak
+	over   int
+	series Series
+	step   int64 // ms per chart point, 0 = every sample
+}
+
+func (c *collector) add(s store.Sample, highMs float64, zone bool) {
+	t, v := s.At.UnixMilli(), -1.0
+	if s.RTT >= 0 {
+		v = float64(s.RTT) / float64(time.Millisecond)
+	}
+	if zone {
+		c.rtts = append(c.rtts, s.RTT)
+		if v > highMs {
+			c.over++
+		}
+		if n := len(c.peaks); v >= 0 && (n < 10 || v > c.peaks[n-1].RTTMs) {
+			i := sort.Search(n, func(i int) bool { return c.peaks[i].RTTMs < v })
+			c.peaks = slices.Insert(c.peaks, i, Peak{T: t, RTTMs: v})
+			c.peaks = c.peaks[:min(len(c.peaks), 10)]
+		}
+	}
+	// Thinned out: the highest value of each step, a loss wins.
+	if n := len(c.series.T); c.step > 0 {
+		t -= t % c.step
+		if n > 0 && c.series.T[n-1] == t {
+			if last := c.series.RTTMs[n-1]; last >= 0 && (v < 0 || v > last) {
+				c.series.RTTMs[n-1] = v
+			}
+			return
+		}
+	}
+	c.series.T = append(c.series.T, t)
+	c.series.RTTMs = append(c.series.RTTMs, v)
+}
+
+// Build evaluates a session. The checksum of the raw data is only needed for
+// documents and takes long for big measurements.
+func Build(st *store.Store, id int64, checksum bool) (Report, []Series, error) {
 	var rep Report
 	info, err := st.Session(id)
 	if err != nil {
-		return rep, nil, nil, err
-	}
-	samples, err := st.Samples(id)
-	if err != nil {
-		return rep, nil, nil, err
+		return rep, nil, err
 	}
 	outages, err := st.Outages(id)
 	if err != nil {
-		return rep, nil, nil, err
+		return rep, nil, err
 	}
 	hopsJSON, _ := st.LatestPath(id)
 	json.Unmarshal([]byte(hopsJSON), &rep.Hops)
@@ -84,7 +125,6 @@ func Build(st *store.Store, id int64) (Report, []Series, []store.Sample, error) 
 	for i := range rep.Hops {
 		rep.Hops[i].Name = names[rep.Hops[i].Addr]
 	}
-	rep.PathChanges, _ = st.PathChanges(id)
 
 	rep.Session = info
 	if len(info.NetInfo) > 0 {
@@ -107,75 +147,80 @@ func Build(st *store.Store, id int64) (Report, []Series, []store.Sample, error) 
 
 	cfg := st.Settings()
 	rep.ZoneDefs = cfg.Zones
-	highMs := cfg.HighLatencyMs
-	rep.HighLatencyMs = highMs
-	byZone := map[path.Zone][]store.Sample{}
-	h := sha256.New()
-	for _, s := range samples {
-		byZone[path.Zone(s.Zone)] = append(byZone[path.Zone(s.Zone)], s)
-		h.Write([]byte(csvLine(s)))
+	rep.HighLatencyMs = cfg.HighLatencyMs
+	first, last, err := st.SampleRange(id)
+	if err != nil {
+		return rep, nil, err
 	}
-	rep.DataSHA256 = hex.EncodeToString(h.Sum(nil))
+	step := int64(0)
+	if secs := (last - first) / 1e9; secs > 2*maxSeriesPoints {
+		step = (secs/maxSeriesPoints + 1) * 1000
+	}
+	byZone := map[string]*collector{}
+	take := func(s store.Sample) {
+		c := byZone[s.Zone]
+		if c == nil {
+			c = &collector{series: Series{Zone: path.Zone(s.Zone)}, step: step}
+			byZone[s.Zone] = c
+		}
+		c.add(s, rep.HighLatencyMs, slices.Contains(path.Zones, path.Zone(s.Zone)))
+	}
+	if checksum {
+		h := sha256.New()
+		err = st.EachSample(id, 0, func(s store.Sample) error {
+			take(s)
+			h.Write([]byte(csvLine(s)))
+			return nil
+		})
+		rep.DataSHA256 = hex.EncodeToString(h.Sum(nil))
+	} else {
+		var zones []string
+		zones, err = st.SampleZones(id)
+		for _, z := range zones {
+			if err != nil {
+				break
+			}
+			err = st.EachZoneSample(id, z, 0, math.MaxInt64, func(ns, us int64) {
+				s := store.Sample{SessionID: id, Zone: z, At: time.Unix(0, ns), RTT: -1}
+				if us >= 0 {
+					s.RTT = time.Duration(us) * time.Microsecond
+				}
+				take(s)
+			})
+		}
+	}
+	if err != nil {
+		return rep, nil, err
+	}
 
 	var series []Series
 	for _, z := range path.Zones {
-		ss := byZone[z]
-		if len(ss) == 0 {
+		c := byZone[string(z)]
+		if c == nil {
 			continue
 		}
-		rtts := make([]time.Duration, len(ss))
-		ser := Series{Zone: z, T: make([]int64, len(ss)), RTTMs: make([]float64, len(ss))}
-		var peaks []Peak
-		zr := ZoneReport{Zone: z}
-		for i, s := range ss {
-			rtts[i] = s.RTT
-			ser.T[i] = s.At.UnixMilli()
-			ser.RTTMs[i] = -1
-			if s.RTT >= 0 {
-				ms := float64(s.RTT) / float64(time.Millisecond)
-				ser.RTTMs[i] = ms
-				peaks = append(peaks, Peak{T: ser.T[i], RTTMs: ms})
-				if ms > highMs {
-					zr.SpikesOver100++
-				}
-			}
-		}
-		sort.Slice(peaks, func(i, j int) bool { return peaks[i].RTTMs > peaks[j].RTTMs })
-		if len(peaks) > 10 {
-			peaks = peaks[:10]
-		}
-		zr.Summary = metrics.Summarize(rtts)
-		zr.Peaks = peaks
-		rep.Zones = append(rep.Zones, zr)
-		series = append(series, ser)
+		rep.Zones = append(rep.Zones, ZoneReport{Zone: z, Summary: metrics.Summarize(c.rtts), Peaks: c.peaks, SpikesOver100: c.over})
+		c.rtts = nil
+		series = append(series, c.series)
 	}
 	// Individually watched hops: chart lines only, not part of the zone stats.
-	var hopKeys []string
+	var extra []string
 	for k := range byZone {
-		if strings.HasPrefix(string(k), "hop:") || strings.HasPrefix(string(k), "dev:") || strings.HasPrefix(string(k), "tcp:") {
-			hopKeys = append(hopKeys, string(k))
+		if !slices.Contains(path.Zones, path.Zone(k)) {
+			extra = append(extra, k)
 		}
 	}
-	sort.Strings(hopKeys)
-	for _, k := range hopKeys {
-		ss := byZone[path.Zone(k)]
-		ser := Series{Zone: path.Zone(k), T: make([]int64, len(ss)), RTTMs: make([]float64, len(ss))}
-		for i, s := range ss {
-			ser.T[i] = s.At.UnixMilli()
-			ser.RTTMs[i] = -1
-			if s.RTT >= 0 {
-				ser.RTTMs[i] = float64(s.RTT) / float64(time.Millisecond)
-			}
-		}
-		series = append(series, ser)
+	sort.Strings(extra)
+	for _, k := range extra {
+		series = append(series, byZone[k].series)
 	}
 	rep.Events, err = st.Events(id)
 	if err != nil {
-		return rep, nil, nil, err
+		return rep, nil, err
 	}
 	rep.Incidents, err = st.Incidents(id)
 	if err != nil {
-		return rep, nil, nil, err
+		return rep, nil, err
 	}
 	if raws, err := st.DocsisSnapshots(id); err == nil {
 		for _, r := range raws {
@@ -192,7 +237,7 @@ func Build(st *store.Store, id int64) (Report, []Series, []store.Sample, error) 
 	rep.Diagnosis = DiagnoseAll(rep.Events, rep.Incidents)
 	addDocsisDiagnosis(&rep.Diagnosis, rep.Docsis, rep.IncidentDocsis)
 	rep.PathChanges = rep.Diagnosis.RouteChanges
-	return rep, series, samples, nil
+	return rep, series, nil
 }
 
 // Live returns event log and diagnosis of a session without loading samples.

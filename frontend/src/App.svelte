@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte'
-  import { StartMonitoring, StopMonitoring, GetStatus, ListSessions, GetSession, Export, SetHopWatched, SetHopZone, SetHopName, GetVersion, GetLive, GetRecent, SaveCustomPoint, DeleteCustomPoint, AddSuggestedPoints, GetSettings, SaveSettings, DefaultSettings, DeleteSession, SetSessionNote, GetDocsis, TestFritz, FritzDebug, ImportSession, PeriodReportURL, EventsOn, Login, Logout, CheckAuth, setUnauthHandler, setReconnectHandler } from './api.js'
+  import { StartMonitoring, StopMonitoring, GetStatus, ListSessions, GetSession, Export, SetHopWatched, SetHopZone, SetHopName, GetVersion, GetLive, GetRecent, SaveCustomPoint, DeleteCustomPoint, AddSuggestedPoints, GetSettings, SaveSettings, DefaultSettings, DeleteSession, SetSessionNote, GetDocsis, TestFritz, FritzDebug, ImportSession, PeriodReportURL, EventsOn, Login, Logout, CheckAuth, setUnauthHandler, setReconnectHandler, setConnectionHandler, Reconnect } from './api.js'
   import Chart from './Chart.svelte'
   import EventLog from './EventLog.svelte'
   import Diagnosis from './Diagnosis.svelte'
@@ -94,7 +94,7 @@
   let histVersion = 0
   let exportMsg = ''
 
-  $: running = ['resolving', 'discovering', 'running'].includes(status.state)
+  $: running = ['resolving', 'discovering', 'waiting', 'running'].includes(status.state)
   $: watched = status.watched || []
   $: names = status.names || {}
   $: liveZones = (status.reps || []).map((r) => r.zone)
@@ -191,6 +191,7 @@
     try {
       await Login(key.trim())
       authed = true
+      if (initDone) Reconnect()
       init()
     } catch (e) { loginError = String(e) }
     loginBusy = false
@@ -230,6 +231,22 @@
     } catch {}
   }
 
+  // Connection to the service.
+  let offlineSince = 0
+  setConnectionHandler((ok) => (offlineSince = ok ? 0 : Date.now()))
+  function setStatus(s) {
+    if (s.sessionId && s.sessionId !== status.sessionId && s.continues !== status.sessionId) resetLive()
+    status = s
+    activeOutage = s.outage || null
+    if (s.startedAt) startedAt = s.startedAt
+    if (s.state === 'error') error = s.message
+    else if (s.state === 'running') error = ''
+  }
+  function resetLive() {
+    live.reset(); liveVersion++
+    stats = {}; outages = []; activeOutage = null; liveEvents = []; liveDiag = null; liveIncidents = []; realLoss = {}; liveNote = ''; liveDocsis = []
+  }
+
   let initDone = false
   async function init() {
     if (initDone) return
@@ -243,11 +260,12 @@
       liveWindow = settings.defaultWindowMin
     } catch {}
     status = await GetStatus()
+    activeOutage = status.outage || null
+    if (status.startedAt) startedAt = status.startedAt
     if (status.sessionId) {
       try {
         const cur = ((await ListSessions()) || []).find((x) => x.id === status.sessionId)
         liveNote = cur?.note || ''
-        if (cur?.startedAt) startedAt = cur.startedAt // e.g. auto-started before the window opened
       } catch {}
     }
     if (status.target) target = status.target
@@ -255,22 +273,18 @@
     await loadRecent()
     setReconnectHandler(async () => {
       // Service restarted or connection lost: catch up.
-      try { status = await GetStatus() } catch {}
+      try {
+        if (await GetVersion() !== version) return location.reload() // service was updated
+        const s = await GetStatus()
+        setStatus(s)
+      } catch { return }
       await loadRecent()
       refreshDiag()
     })
-    EventsOn('status', (s) => {
-      if (s.sessionId && s.sessionId !== status.sessionId) {
-        // New measurement (also when started from another browser).
-        live.reset(); liveVersion++
-        stats = {}; outages = []; activeOutage = null; liveEvents = []; liveDiag = null; liveIncidents = []; realLoss = {}; liveNote = ''; liveDocsis = []
-        startedAt = Date.now()
-      }
-      status = s
-      if (s.state === 'error') error = s.message
-    })
+    EventsOn('status', setStatus) // also new measurements started from another browser
     EventsOn('samples', (batch) => {
       for (const s of batch) live.add(s.zone, s.t, s.rttMs)
+      live.trim()
       liveVersion++
     })
     EventsOn('stats', (s) => (stats = s))
@@ -305,8 +319,7 @@
   async function start() {
     error = ''
     localStorage.setItem('target', target)
-    live.reset(); liveVersion++
-    stats = {}; outages = []; activeOutage = null; liveEvents = []; liveDiag = null; liveIncidents = []; realLoss = {}; liveNote = ''; liveDocsis = []
+    resetLive()
     startedAt = Date.now()
     try { await StartMonitoring(target.trim()) } catch (e) { error = String(e) }
   }
@@ -377,6 +390,9 @@
 </header>
 
 <main>
+  {#if offlineSince}
+    <div class="card err">Verbindung zum Dienst unterbrochen seit {fmtTime(offlineSince)} – die Anzeige ist nicht aktuell. Verbindung wird automatisch wiederhergestellt …</div>
+  {/if}
   {#if tab === 'live'}
     <section class="card controls">
       <label>
@@ -408,12 +424,13 @@
       {/if}
       <span class="state">
         {#if status.state === 'resolving'}Löse Namen auf …
-        {:else if status.state === 'discovering'}{status.message}
+        {:else if status.state === 'discovering' || status.state === 'waiting'}{status.message}
         {:else if status.state === 'running'}Läuft seit {fmtDur((now - startedAt) / 1000)} · Ziel {status.targetIp} · Sitzung #{status.sessionId}
         {:else}Bereit{/if}
       </span>
     </section>
 
+    {#if status.warning && running}<div class="card err">{status.warning}</div>{/if}
     {#if error}<div class="card err">{error}</div>{/if}
 
     {#if activeOutage}

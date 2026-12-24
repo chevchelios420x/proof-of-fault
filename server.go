@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -235,7 +236,7 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 			w.Write(msg)
 			fl.Flush()
 		case <-keep.C:
-			fmt.Fprint(w, ": keep-alive\n\n")
+			fmt.Fprint(w, "event: alive\ndata: 0\n\n") // lets the browser notice dead connections
 			fl.Flush()
 		}
 	}
@@ -263,14 +264,22 @@ func (s *server) export(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if format == "csv" || format == "pof" { // possibly hundreds of MB
+		ctype := map[string]string{"csv": "text/csv; charset=utf-8", "pof": "application/zip"}[format]
+		attachment(w, name, ctype)
+		if err := s.app.export(w, id, format); err != nil {
+			log.Printf("Export #%d: %v", id, err)
+			panic(http.ErrAbortHandler) // the browser reports a failed download
+		}
+		return
+	}
 	// Render into memory first so errors still produce a proper status.
 	var buf bytes.Buffer
 	if err := s.app.export(&buf, id, format); err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	ctype := map[string]string{"html": "text/html; charset=utf-8", "csv": "text/csv; charset=utf-8",
-		"events": "text/csv; charset=utf-8", "pof": "application/zip"}[format]
+	ctype := map[string]string{"html": "text/html; charset=utf-8", "events": "text/csv; charset=utf-8"}[format]
 	if format == "html" && r.URL.Query().Get("view") == "1" {
 		w.Header().Set("Content-Type", ctype)
 	} else {
@@ -280,12 +289,19 @@ func (s *server) export(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) importFile(w http.ResponseWriter, r *http.Request) {
-	b, err := io.ReadAll(io.LimitReader(r.Body, 4<<30))
+	f, err := os.CreateTemp("", "proof-of-fault-import-*")
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	n, err := io.Copy(f, http.MaxBytesReader(w, r.Body, 4<<30))
 	if err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	id, err := s.app.importSession(bytes.NewReader(b), int64(len(b)))
+	id, err := s.app.importSession(f, n)
 	if err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
@@ -384,13 +400,9 @@ func (h *hub) emit(ev string, data any) {
 	}
 }
 
-// serve runs the web server until ctx ends.
-func serve(ctx context.Context, s *server, cfg *agentConfig, dir string) error {
-	srv := &http.Server{Addr: cfg.Listen, Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second}
-	ln, err := net.Listen("tcp", cfg.Listen)
-	if err != nil {
-		return fmt.Errorf("Webserver %s: %w", cfg.Listen, err)
-	}
+// serve runs the web server on ln until ctx ends.
+func serve(ctx context.Context, s *server, ln net.Listener, cfg *agentConfig, dir string) error {
+	srv := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		sc, cancel := context.WithTimeout(context.Background(), 3*time.Second)

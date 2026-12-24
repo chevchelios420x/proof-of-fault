@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"log"
 	"math/big"
 	"net"
 	"os"
@@ -83,9 +84,16 @@ func loadAgentConfig(dir string) (*agentConfig, error) {
 	}
 	b, err := os.ReadFile(p)
 	if err == nil {
+		def := *c
 		if err := json.Unmarshal(b, c); err != nil {
-			return nil, fmt.Errorf("%s: %w", p, err)
+			// Damaged (e.g. power loss while writing): the service must still
+			// start. "status" shows the new access key.
+			log.Printf("%s ist beschädigt (%v), wird neu angelegt", p, err)
+			os.Rename(p, p+".defekt")
+			*c = def
 		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
 	}
 	if c.Token == "" {
 		c.Token = newUUID()
@@ -98,7 +106,11 @@ func loadAgentConfig(dir string) (*agentConfig, error) {
 
 func (c *agentConfig) save(dir string) error {
 	b, _ := json.MarshalIndent(c, "", "  ")
-	return os.WriteFile(filepath.Join(dir, "agent.json"), b, 0o600)
+	p := filepath.Join(dir, "agent.json")
+	if err := os.WriteFile(p+".new", b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(p+".new", p)
 }
 
 // newUUID returns a random UUID (version 4).

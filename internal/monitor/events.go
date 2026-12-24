@@ -53,6 +53,7 @@ type tick struct {
 	order  []series // sorted by TTL, target last
 	custom []series // user-defined measuring points (not on the path)
 	result map[string]time.Duration
+	sent   map[string]time.Time // exact time of each probe
 }
 
 type episode struct {
@@ -141,6 +142,19 @@ func (r *runner) finishTick(t *tick) {
 	if n == 0 {
 		return
 	}
+	if t.at.Before(r.settling) {
+		answered := false
+		for _, rtt := range t.result {
+			answered = answered || rtt >= 0
+		}
+		if !answered {
+			return // just woken up, network not back yet
+		}
+	}
+	r.settling = time.Time{}
+	r.rotate(t.at)
+	r.lastTick = t.at
+	r.record(t)
 	lost := make([]bool, n)
 	spiked := make([]bool, n)
 	base := make([]time.Duration, n)
@@ -172,6 +186,8 @@ func (r *runner) finishTick(t *tick) {
 		}
 		return i
 	}
+
+	r.judgeOutage(t, lost)
 
 	lostFrom := n
 	if anyLost {
@@ -223,6 +239,26 @@ func (r *runner) finishTick(t *tick) {
 	r.trackIncident(ts)
 
 	r.closeEpisodes(t.seq, false)
+}
+
+// record stores the samples of a tick and updates the live statistics.
+func (r *runner) record(t *tick) {
+	for _, list := range [][]series{t.order, t.custom} {
+		for _, s := range list {
+			rtt, ok := t.result[s.key]
+			if !ok {
+				rtt = -1
+			}
+			at, ok := t.sent[s.key]
+			if !ok {
+				at = t.at
+			}
+			r.m.store.AddSample(store.Sample{SessionID: r.sid, Zone: s.key, At: at, RTT: rtt})
+			if !isExtraKey(s.key) {
+				r.zones[s.zone].stats.Add(rtt)
+			}
+		}
+	}
 }
 
 // checkCustom logs unanswered user-defined measuring points together with
@@ -357,7 +393,7 @@ func (r *runner) logEvent(e store.Event) {
 	if e.T == 0 {
 		e.T = time.Now().UnixMilli()
 	}
-	e, _ = r.m.store.AddEvent(r.sid, e)
+	e = r.m.store.AddEvent(r.sid, e)
 	r.m.emit(EvLog, e)
 }
 

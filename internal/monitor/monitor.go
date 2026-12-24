@@ -4,12 +4,15 @@ package monitor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,9 +46,13 @@ const (
 
 // Status is sent whenever the state of the monitor changes.
 type Status struct {
-	State     string                `json:"state"` // idle | resolving | discovering | running | error
+	State     string                `json:"state"` // idle | resolving | discovering | waiting | running | error
 	Message   string                `json:"message"`
+	Warning   string                `json:"warning"` // problem while running, e.g. samples cannot be stored
 	SessionID int64                 `json:"sessionId"`
+	Continues int64                 `json:"continues"` // previous session of the same measurement (daily split), 0 = none
+	StartedAt int64                 `json:"startedAt"` // start of the whole measurement (unix ms)
+	Outage    *OutageEvent          `json:"outage"`    // running outage, for browsers that connect meanwhile
 	Target    string                `json:"target"`
 	TargetIP  string                `json:"targetIp"`
 	Reps      []path.Representative `json:"reps"`
@@ -101,6 +108,7 @@ type Monitor struct {
 	cancel  context.CancelFunc
 	done    chan struct{}
 	cmds    chan func(*runner)
+	looping bool // the session loop accepts cmds
 	status  Status
 	watched map[string]bool
 	cfg     config.Settings
@@ -170,7 +178,14 @@ func (m *Monitor) setStatus(f func(*Status)) {
 }
 
 // Start begins monitoring target (IP or host name).
-func (m *Monitor) Start(target string) error {
+func (m *Monitor) Start(target string) error { return m.start(target, false) }
+
+// Resume continues a measurement after a restart of the service. Unlike
+// Start it does not give up: right after booting the network may be missing,
+// and during an outage neither DNS nor traceroute work.
+func (m *Monitor) Resume(target string) error { return m.start(target, true) }
+
+func (m *Monitor) start(target string, resume bool) error {
 	m.mu.Lock()
 	if m.cancel != nil {
 		m.mu.Unlock()
@@ -185,11 +200,14 @@ func (m *Monitor) Start(target string) error {
 
 	go func() {
 		defer close(m.done)
-		err := m.run(ctx, target)
+		err := m.run(ctx, target, resume)
+		m.mu.Lock()
+		m.looping = false
+		m.mu.Unlock()
 		if err != nil && !errors.Is(err, context.Canceled) {
-			m.setStatus(func(s *Status) { s.State, s.Message = "error", err.Error() })
+			m.setStatus(func(s *Status) { s.State, s.Message, s.Warning = "error", err.Error(), "" })
 		} else {
-			m.setStatus(func(s *Status) { s.State, s.Message = "idle", "" })
+			m.setStatus(func(s *Status) { s.State, s.Message, s.Warning = "idle", "", "" })
 		}
 		m.mu.Lock()
 		m.cancel = nil
@@ -201,7 +219,7 @@ func (m *Monitor) Start(target string) error {
 // send runs f inside the session loop; it reports false if no session runs.
 func (m *Monitor) send(f func(*runner)) bool {
 	m.mu.Lock()
-	cmds, done, running := m.cmds, m.done, m.cancel != nil
+	cmds, done, running := m.cmds, m.done, m.cancel != nil && m.looping
 	m.mu.Unlock()
 	if !running {
 		return false
@@ -249,6 +267,10 @@ func (m *Monitor) SetHopWatched(addr string, on bool) {
 // customStatus resolves all user-defined measuring points.
 func (m *Monitor) customStatus(ctx context.Context) []CustomStatus {
 	pts, _ := m.store.CustomPoints()
+	known := map[string]string{}
+	for _, c := range m.Status().Custom {
+		known[c.Host] = c.IP
+	}
 	out := make([]CustomStatus, 0, len(pts))
 	for _, p := range pts {
 		cs := CustomStatus{CustomPoint: p}
@@ -257,6 +279,7 @@ func (m *Monitor) customStatus(ctx context.Context) []CustomStatus {
 		cancel()
 		if err != nil {
 			cs.Error = err.Error()
+			cs.IP = known[p.Host] // no DNS during an outage: keep measuring
 		} else {
 			cs.IP = a.String()
 		}
@@ -390,56 +413,136 @@ func resolve(ctx context.Context, target string) (netip.Addr, error) {
 	return addrs[0].Unmap(), nil
 }
 
-func (m *Monitor) run(ctx context.Context, target string) error {
-	dst, err := resolve(ctx, target)
-	if err != nil {
+const (
+	retryEvery   = 5 * time.Second
+	lastPathWait = time.Minute // then resume with the last known route
+)
+
+func (m *Monitor) run(ctx context.Context, target string, resume bool) error {
+	began := time.Now()
+	var dst netip.Addr
+	var hops []path.Hop
+	for {
+		var err error
+		if dst, hops, err = m.findPath(ctx, target, resume, time.Since(began) >= lastPathWait); err == nil {
+			break
+		}
+		if !resume || ctx.Err() != nil {
+			return err
+		}
+		m.setStatus(func(s *Status) {
+			s.State, s.Message = "waiting", "Messung wird fortgesetzt, sobald das Netzwerk bereit ist ("+err.Error()+")"
+		})
+		select {
+		case <-time.After(retryEvery):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	reps := path.Representatives(ctx, m.prober, hops, dst)
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cfg := m.Settings()
-	cfg.LastTarget = target
-	m.store.SaveSettings(cfg)
+
 	m.mu.Lock()
-	m.cfg = cfg
+	m.cfg.LastTarget = target
+	cfg := m.cfg
 	m.mu.Unlock()
+	m.store.SaveSettings(cfg)
 	if cfg.PreventSleep {
 		defer power.KeepAwake().Release()
 	}
+	start := time.Now()
+	sid, err := m.newSession(target, dst, hops, start)
+	for err != nil {
+		if !resume {
+			return err
+		}
+		m.setStatus(func(s *Status) { s.State, s.Message = "waiting", "Messung kann nicht gespeichert werden: "+err.Error() })
+		select {
+		case <-time.After(retryEvery):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		start = time.Now()
+		sid, err = m.newSession(target, dst, hops, start)
+	}
+	m.store.SetResume(target)
 
-	host, _ := os.Hostname()
-	sid, err := m.store.CreateSession(target, dst.String(), map[string]string{
-		"hostname": host, "os": runtime.GOOS, "arch": runtime.GOARCH,
-	})
-	if err != nil {
-		return err
-	}
-	defer m.store.EndSession(sid)
-	// Document the measuring computer's network setup (adapter, gateway,
-	// routes, ARP) without delaying the start.
-	go func() { m.store.SetNetInfo(sid, netinfo.Capture(dst)) }()
-
-	m.setStatus(func(s *Status) {
-		s.State, s.SessionID, s.TargetIP = "discovering", sid, dst.String()
-		s.Message = "Ermittle Route (Traceroute) …"
-	})
-	hops, err := path.Discover(ctx, m.prober, dst, m.overrides())
-	if err != nil {
-		return err
-	}
-	if len(hops) == 0 {
-		return errors.New("kein einziger Hop hat geantwortet – ist die Netzwerkverbindung aktiv?")
-	}
-	reps := path.Representatives(ctx, m.prober, hops, dst)
-	m.store.SavePath(sid, time.Now(), hops)
+	m.mu.Lock()
+	m.looping = true
+	m.mu.Unlock()
+	r := newRunner(m, sid, dst, hops, reps)
+	r.target, r.started = target, start
+	defer func() { m.store.EndSession(r.sid, time.Now()) }()
+	r.setCustom(m.Status().Custom)
 	m.setStatus(func(s *Status) {
 		s.State, s.Message, s.Hops, s.Reps = "running", "", hops, reps
+		s.SessionID, s.TargetIP, s.StartedAt = sid, dst.String(), start.UnixMilli()
 	})
-
-	r := newRunner(m, sid, dst, hops, reps)
-	r.setCustom(m.Status().Custom)
 	r.logEvent(store.Event{Kind: KindSession, Severity: "info",
 		Title:  fmt.Sprintf("Messung gestartet: %s (%s)", target, dst),
 		Detail: "Route: " + describePath(hops, r.names) + ". Messpunkte: " + repsText(reps) + "."})
 	return r.loop(ctx)
+}
+
+// findPath resolves the target and traces the route. When resuming, the
+// route of the last measurement replaces what cannot be found out during an
+// outage; without any answering hop only after some time (useLast), because
+// right after booting the network just is not ready yet.
+func (m *Monitor) findPath(ctx context.Context, target string, resume, useLast bool) (netip.Addr, []path.Hop, error) {
+	var last []path.Hop
+	var lastIP netip.Addr
+	if resume {
+		ip, js := m.store.LastPath(target)
+		if a, err := netip.ParseAddr(ip); err == nil && json.Unmarshal([]byte(js), &last) == nil {
+			lastIP = a
+		}
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	dst, err := resolve(rctx, target)
+	cancel()
+	if err != nil {
+		if !lastIP.IsValid() {
+			return dst, nil, err
+		}
+		dst = lastIP
+	}
+	m.setStatus(func(s *Status) {
+		s.State, s.TargetIP, s.Message = "discovering", dst.String(), "Ermittle Route (Traceroute) …"
+	})
+	ov := m.overrides()
+	hops, err := path.Discover(ctx, m.prober, dst, ov)
+	if err != nil {
+		return dst, nil, err
+	}
+	if len(last) > 0 && dst == lastIP {
+		path.Classify(last, ov)
+		sameHome := len(hops) > 0 && hops[0].Addr == last[0].Addr
+		if len(hops) == 0 && useLast || sameHome && !acceptPath(last, hops, dst) {
+			return dst, last, nil
+		}
+	}
+	if len(hops) == 0 {
+		return dst, nil, errors.New("kein einziger Hop hat geantwortet – ist die Netzwerkverbindung aktiv?")
+	}
+	return dst, hops, nil
+}
+
+// newSession creates a session with route and network snapshot.
+func (m *Monitor) newSession(target string, dst netip.Addr, hops []path.Hop, at time.Time) (int64, error) {
+	host, _ := os.Hostname()
+	sid, err := m.store.CreateSession(target, dst.String(), map[string]string{
+		"hostname": host, "os": runtime.GOOS, "arch": runtime.GOARCH,
+	}, at)
+	if err != nil {
+		return 0, err
+	}
+	m.store.SavePath(sid, at, hops)
+	// Document the measuring computer's network setup (adapter, gateway,
+	// routes, ARP) without delaying the measurement.
+	go func() { m.store.SetNetInfo(sid, netinfo.Capture(dst)) }()
+	return sid, nil
 }
 
 // runner holds the state of one running session.
@@ -455,7 +558,18 @@ type runner struct {
 	hopMode    map[string]*hopProbe // individually watched hops by address
 	fault      path.Zone            // currently attributed outage zone, "" = none
 	faultSince time.Time
+	faultNext  path.Zone // other zone the running outage seems to have moved to
+	faultNextN int
+	faultNextT time.Time
 	pending    []LiveSample
+	warning    string
+
+	target   string
+	started  time.Time // start of the current session
+	alive    time.Time // wall clock of the last activity of the loop
+	lastTick time.Time // last judged tick
+	settling time.Time // after an interruption: wait for the network until then
+	pathGen  int       // discards outdated route evaluations
 
 	// event analysis
 	seq         int
@@ -499,7 +613,7 @@ type result struct {
 }
 
 type zoneState struct {
-	rtts        []time.Duration
+	stats       metrics.Stats
 	streak      int
 	streakStart time.Time
 }
@@ -539,15 +653,17 @@ func (r *runner) loop(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			r.closeFault(time.Now())
 			r.drainTicks(true)
+			r.closeFault(r.lastTick.Add(interval))
 			r.closeIncident()
 			r.closeEpisodes(r.seq, true)
 			r.logEvent(store.Event{Kind: KindSession, Severity: "info", Title: "Messung beendet"})
 			return ctx.Err()
 		case <-tick.C:
+			r.checkGap(time.Now())
 			r.fire(ctx, &wg)
 		case res := <-r.results:
+			r.checkGap(time.Now())
 			r.handle(res)
 		case <-flush.C:
 			r.flushLive()
@@ -555,8 +671,9 @@ func (r *runner) loop(ctx context.Context) error {
 			r.rediscover()
 		case <-echoCheck.C:
 			r.recheckEcho()
+			r.retryCustom()
 		case hops := <-r.pathUpdates:
-			r.updatePath(ctx, hops)
+			r.updatePath(hops)
 		case f := <-r.m.cmds:
 			f(r)
 			if r.cfg.Fritz.IntervalSec != docsisEvery { // settings changed
@@ -588,7 +705,8 @@ func (r *runner) recheckEcho() {
 			if !path.AnswersEcho(r.ctx, r.m.prober, a) {
 				return
 			}
-			r.m.send(func(r *runner) {
+			r.post(func(r *runner) {
+				r.reps = slices.Clone(r.reps) // shared with the status
 				for i := range r.reps {
 					if r.reps[i].Addr == a && r.reps[i].Zone == zone && !r.reps[i].Direct {
 						r.reps[i].Direct = true
@@ -600,6 +718,101 @@ func (r *runner) recheckEcho() {
 				}
 			})
 		}()
+	}
+}
+
+// post hands f from a background goroutine to the loop.
+func (r *runner) post(f func(*runner)) {
+	select {
+	case r.m.cmds <- f:
+	case <-r.ctx.Done():
+	}
+}
+
+// retryCustom resolves host names again that failed before (e.g. because
+// the service started during an outage).
+func (r *runner) retryCustom() {
+	for _, c := range r.m.Status().Custom {
+		if c.Error != "" && (c.Enabled || c.TCP) {
+			go r.m.applyCustom()
+			return
+		}
+	}
+}
+
+// gapAfter is how long the loop may be silent (it wakes every second) before
+// this counts as interruption: standby, or a frozen computer or VM.
+const gapAfter = 5 * time.Second
+
+// checkGap notices interruptions by the wall clock. Nothing was measured
+// meanwhile, so outages and incidents end at the last judged second, and
+// probes under way (they only timed out because of the standby) are dropped.
+func (r *runner) checkGap(now time.Time) {
+	now = now.Round(0) // the monotonic clock may stop during standby
+	last := r.alive
+	r.alive = now
+	d := now.Sub(last)
+	if last.IsZero() || d >= -gapAfter && d <= gapAfter {
+		return
+	}
+	r.drainTicks(true)
+	end := r.lastTick.Add(interval)
+	if r.lastTick.IsZero() {
+		end = last
+	}
+	r.closeFault(end)
+	r.closeIncident()
+	r.closeEpisodes(r.seq, true)
+	r.recent = nil
+	for _, z := range r.zones {
+		z.streak = 0
+	}
+	r.settling = now.Add(20 * time.Second)
+	text := "Der Computer hat " + d.Round(time.Second).String() + " nicht gemessen (Standby, Ruhezustand oder Stillstand). Dieser Zeitraum zählt weder als Ausfall noch als gemessene Zeit."
+	if d < 0 {
+		text = "Die Uhr des Computers wurde um " + (-d).Round(time.Second).String() + " zurückgestellt."
+	}
+	r.logEvent(store.Event{T: end.UnixMilli(), Kind: KindSession, Severity: "warn", Title: "Messung unterbrochen", Detail: text})
+	if r.ctx != nil {
+		r.rediscover() // possibly another network now
+	}
+}
+
+// rotateAfter is the minimum length of a session that is split at midnight.
+var rotateAfter = 6 * time.Hour
+
+// rotate splits a continuous measurement at midnight: the current session
+// ends at the moment the next one begins. Sessions stay small enough to
+// evaluate, and old ones can be deleted while the measurement goes on.
+func (r *runner) rotate(at time.Time) {
+	if r.lastTick.IsZero() || at.Before(r.started.Add(rotateAfter)) || at.Local().Format(time.DateOnly) == r.lastTick.Local().Format(time.DateOnly) {
+		return
+	}
+	sid, err := r.m.newSession(r.target, r.dst, r.hops, at)
+	if err != nil {
+		log.Printf("Tageswechsel: %v", err) // measurement goes on in the old session
+		return
+	}
+	r.closeIncident()
+	r.closeEpisodes(r.seq, true)
+	fault := r.fault
+	if fault != "" {
+		r.endFault(at, "Ausfall dauert an, Fortsetzung in Messung #"+fmt.Sprint(sid))
+	}
+	r.logEvent(store.Event{T: at.UnixMilli(), Kind: KindSession, Severity: "info", Title: fmt.Sprintf("Tageswechsel: Fortsetzung in Messung #%d", sid)})
+	old := r.sid
+	r.m.store.CopyNote(old, sid)
+	r.m.store.EndSession(old, at)
+	r.sid, r.started = sid, at
+	for _, z := range r.zones {
+		z.stats = metrics.Stats{}
+	}
+	r.realLost = map[string]int{}
+	r.m.setStatus(func(s *Status) { s.SessionID, s.Continues = sid, old })
+	r.logEvent(store.Event{T: at.UnixMilli(), Kind: KindSession, Severity: "info", Title: fmt.Sprintf("Fortsetzung von Messung #%d: %s (%s)", old, r.target, r.dst),
+		Detail: "Route: " + describePath(r.hops, r.names) + ". Messpunkte: " + repsText(r.reps) + "."})
+	if fault != "" {
+		r.beginFault(fault, at)
 	}
 }
 
@@ -623,7 +836,7 @@ func (r *runner) rediscover() {
 // one call form a tick that is judged as a whole.
 func (r *runner) fire(ctx context.Context, wg *sync.WaitGroup) {
 	r.seq++
-	t := &tick{seq: r.seq, at: time.Now(), order: r.seriesOrder(), result: map[string]time.Duration{}}
+	t := &tick{seq: r.seq, at: time.Now(), order: r.seriesOrder(), result: map[string]time.Duration{}, sent: map[string]time.Time{}}
 	for _, c := range r.custom {
 		t.custom = append(t.custom, c.s)
 	}
@@ -714,13 +927,15 @@ func (r *runner) setCustom(cs []CustomStatus) {
 	}
 }
 
-// drainTicks judges completed ticks strictly in order. Ticks that are
-// overdue (or all, when stopping) count missing results as loss.
+// drainTicks judges completed ticks strictly in order. Overdue ticks count
+// missing results as loss. When the measurement stops or was interrupted
+// (all), ticks still waiting for answers are dropped: nobody knows whether
+// the answers would have come.
 func (r *runner) drainTicks(all bool) {
-	for {
+	for ; r.nextSeq <= r.seq; r.nextSeq++ {
 		t, ok := r.ticks[r.nextSeq]
 		if !ok {
-			return
+			continue
 		}
 		complete := len(t.result) >= len(t.order)+len(t.custom)
 		overdue := r.seq-t.seq > int(r.cfg.ProbeTimeout()/interval)+2
@@ -728,8 +943,9 @@ func (r *runner) drainTicks(all bool) {
 			return
 		}
 		delete(r.ticks, r.nextSeq)
-		r.nextSeq++
-		r.finishTick(t)
+		if complete || overdue {
+			r.finishTick(t)
+		}
 	}
 }
 
@@ -801,7 +1017,7 @@ func (r *runner) syncWatched() {
 		go func() {
 			defer r.wg.Done()
 			if path.AnswersEcho(r.ctx, r.m.prober, a) {
-				r.m.send(func(r *runner) {
+				r.post(func(r *runner) {
 					if h, ok := r.hopMode[addr]; ok {
 						h.direct = true
 					}
@@ -811,102 +1027,158 @@ func (r *runner) syncWatched() {
 	}
 }
 
-// reclassify applies changed zone overrides to the current path.
-func (r *runner) reclassify(ov map[string]path.Zone) {
-	path.Classify(r.hops, ov)
-	oldReps := r.reps
-	r.reps = path.Representatives(r.ctx, r.m.prober, r.hops, r.dst)
-	r.logEvent(store.Event{Kind: KindZones, Severity: "info", Title: "Zonen vom Benutzer geändert",
-		Detail: "Route: " + describePath(r.hops, r.names) + ". Messpunkte: " + repsText(oldReps) + " → " + repsText(r.reps) + "."})
-	for _, z := range path.Zones {
-		r.zones[z].streak = 0
-	}
-	r.closeFault(time.Now())
-	r.m.store.SavePath(r.sid, time.Now(), r.hops)
-	hops := append([]path.Hop(nil), r.hops...)
-	r.m.setStatus(func(s *Status) { s.Hops, s.Reps = hops, r.reps })
+// findReps determines the measuring points of a route in the background (that
+// needs pings and must not delay the measurement) and applies them.
+func (r *runner) findReps(hops []path.Hop, apply func(r *runner, reps []path.Representative)) {
+	r.pathGen++
+	gen := r.pathGen
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		reps := path.Representatives(r.ctx, r.m.prober, hops, r.dst)
+		r.post(func(r *runner) {
+			if gen != r.pathGen {
+				return // a newer route is being evaluated
+			}
+			for i := range reps { // no answer during an outage is no reason to measure differently
+				for _, old := range r.reps {
+					reps[i].Direct = reps[i].Direct || old.Addr == reps[i].Addr && old.Direct
+				}
+			}
+			apply(r, reps)
+		})
+	}()
 }
 
+// reclassify applies changed zone overrides to the current path.
+func (r *runner) reclassify(ov map[string]path.Zone) {
+	hops := slices.Clone(r.hops)
+	path.Classify(hops, ov)
+	r.findReps(hops, func(r *runner, reps []path.Representative) {
+		oldReps := r.reps
+		r.hops, r.reps = hops, reps
+		r.logEvent(store.Event{Kind: KindZones, Severity: "info", Title: "Zonen vom Benutzer geändert",
+			Detail: "Route: " + describePath(r.hops, r.names) + ". Messpunkte: " + repsText(oldReps) + " → " + repsText(r.reps) + "."})
+		r.closeFault(time.Now())
+		for _, z := range path.Zones {
+			r.zones[z].streak = 0
+		}
+		r.m.store.SavePath(r.sid, time.Now(), hops)
+		r.m.setStatus(func(s *Status) { s.Hops, s.Reps = hops, reps })
+	})
+}
+
+// handle takes one probe result: shown live at once, stored and judged as
+// soon as its tick is complete.
 func (r *runner) handle(res result) {
+	t := r.ticks[res.seq]
+	if t == nil {
+		return // measured before an interruption
+	}
 	ms := -1.0
 	if res.rtt >= 0 {
 		ms = float64(res.rtt) / float64(time.Millisecond)
 	}
-	r.m.store.AddSample(store.Sample{SessionID: r.sid, Zone: res.zone, At: res.at, RTT: res.rtt})
 	r.pending = append(r.pending, LiveSample{Zone: res.zone, T: res.at.UnixMilli(), RTTMs: ms})
-	if t := r.ticks[res.seq]; t != nil {
-		t.result[res.zone] = res.rtt
-		r.drainTicks(false)
-	}
-	if isExtraKey(res.zone) {
-		return
-	}
-	z := r.zones[path.Zone(res.zone)]
-	z.rtts = append(z.rtts, res.rtt)
-	if res.rtt < 0 {
-		if z.streak == 0 {
-			z.streakStart = res.at
-		}
-		z.streak++
-	} else {
-		z.streak = 0
-	}
-	r.evaluate(res.at)
+	t.result[res.zone] = res.rtt
+	t.sent[res.zone] = res.at
+	r.drainTicks(false)
 }
 
-// evaluate attributes an outage to the first zone from which on every
-// measured zone (up to the target) is down. Losses at an intermediate zone
+// judgeOutage attributes an outage to the first zone from which on every
+// measured zone up to the target is down. Losses at an intermediate zone
 // while the target still answers are ICMP rate limiting / silent hops and
-// are not counted as outage.
-func (r *runner) evaluate(now time.Time) {
-	var measured []path.Zone
-	for _, rep := range r.reps {
-		measured = append(measured, rep.Zone)
-	}
-	fault := path.Zone("")
-	var since time.Time
-	for i := range measured {
-		allDown := true
-		for _, z := range measured[i:] {
-			if r.zones[z].streak < r.cfg.OutageAfter {
-				allDown = false
-				break
-			}
+// are not counted as outage. An outage lasts until the target answers.
+func (r *runner) judgeOutage(t *tick, lost []bool) {
+	var zones []path.Zone
+	for i, s := range t.order {
+		if isExtraKey(s.key) {
+			continue
 		}
-		if allDown {
-			fault, since = measured[i], r.zones[measured[i]].streakStart
-			break
+		z := r.zones[s.zone]
+		zones = append(zones, s.zone)
+		if !lost[i] {
+			z.streak = 0
+			continue
 		}
+		if z.streak == 0 {
+			z.streakStart = t.at
+		}
+		z.streak++
 	}
-	if fault == r.fault {
+	if len(zones) == 0 {
 		return
 	}
-	r.closeFault(now)
-	if fault != "" {
-		r.fault, r.faultSince = fault, since
-		r.m.store.StartOutage(r.sid, string(fault), since)
-		r.logEvent(store.Event{T: since.UnixMilli(), Kind: KindOutageStart, Severity: "crit", Zone: string(fault),
-			Title:  fmt.Sprintf("AUSFALL: keine Verbindung ab Zone %s", fault),
-			Detail: fmt.Sprintf("Mindestens %d Sekunden in Folge keine Antwort ab %s bis zum Ziel. Ursache im Bereich %s. Route wird zur Kontrolle neu ermittelt.", r.cfg.OutageAfter, fault, zoneText(fault))})
-		if r.ctx != nil {
-			r.rediscover()
+	downFrom := func(n int) path.Zone {
+		z := path.Zone("")
+		for i := len(zones) - 1; i >= 0 && r.zones[zones[i]].streak >= max(1, n); i-- {
+			z = zones[i]
 		}
-		r.m.emit(EvOutage, OutageEvent{Zone: fault, Since: since.UnixMilli(), Active: true})
+		return z
 	}
+	target := r.zones[zones[len(zones)-1]]
+	if r.fault == "" {
+		if target.streak >= r.cfg.OutageAfter {
+			// One second tolerance: the probes do not fail all at once.
+			r.beginFault(downFrom(r.cfg.OutageAfter-1), target.streakStart)
+		}
+		return
+	}
+	if target.streak == 0 {
+		r.closeFault(t.at)
+		return
+	}
+	// The cause may move while the outage goes on (first the provider,
+	// then the router restarts), but single answers do not split it.
+	z := downFrom(1)
+	if z == r.fault {
+		r.faultNext, r.faultNextN = "", 0
+		return
+	}
+	if z != r.faultNext {
+		r.faultNext, r.faultNextN, r.faultNextT = z, 0, t.at
+	}
+	if r.faultNextN++; r.faultNextN >= splitAfter {
+		since := r.faultNextT
+		r.closeFault(since)
+		r.beginFault(z, since)
+	}
+}
+
+func (r *runner) beginFault(fault path.Zone, since time.Time) {
+	r.fault, r.faultSince, r.faultNext, r.faultNextN = fault, since, "", 0
+	r.m.store.StartOutage(r.sid, string(fault), since)
+	r.logEvent(store.Event{T: since.UnixMilli(), Kind: KindOutageStart, Severity: "crit", Zone: string(fault),
+		Title:  fmt.Sprintf("AUSFALL: keine Verbindung ab Zone %s", fault),
+		Detail: fmt.Sprintf("Mindestens %d Sekunden in Folge keine Antwort ab %s bis zum Ziel. Ursache im Bereich %s. Route wird zur Kontrolle neu ermittelt.", r.cfg.OutageAfter, fault, zoneText(fault))})
+	if r.ctx != nil {
+		r.rediscover()
+	}
+	ev := OutageEvent{Zone: fault, Since: since.UnixMilli(), Active: true}
+	r.m.setStatus(func(s *Status) { s.Outage = &ev })
+	r.m.emit(EvOutage, ev)
 }
 
 func (r *runner) closeFault(now time.Time) {
 	if r.fault == "" {
 		return
 	}
+	r.endFault(now, "Verbindung wieder da.")
+	if r.ctx != nil {
+		r.rediscover()
+	}
+}
+
+func (r *runner) endFault(now time.Time, note string) {
+	if now.Before(r.faultSince) {
+		now = r.faultSince
+	}
 	r.m.store.EndOutage(r.sid, string(r.fault), now)
 	d := now.Sub(r.faultSince).Round(time.Second)
 	r.logEvent(store.Event{T: now.UnixMilli(), Kind: KindOutageEnd, Severity: "ok", Zone: string(r.fault), Count: int(d / time.Second),
 		Title:  fmt.Sprintf("Ausfall beendet (Zone %s, Dauer %s)", r.fault, d),
-		Detail: fmt.Sprintf("Verbindung wieder da. Ausfall von %s bis %s.", r.faultSince.Format("15:04:05"), now.Format("15:04:05"))})
-	if r.ctx != nil {
-		r.rediscover()
-	}
+		Detail: fmt.Sprintf("%s Ausfall von %s bis %s.", note, r.faultSince.Format("15:04:05"), now.Format("15:04:05"))})
+	r.m.setStatus(func(s *Status) { s.Outage = nil })
 	r.m.emit(EvOutage, OutageEvent{Zone: r.fault, Since: now.UnixMilli(), Active: false})
 	r.fault = ""
 }
@@ -918,7 +1190,7 @@ func (r *runner) flushLive() {
 	}
 	stats := map[path.Zone]metrics.Summary{}
 	for _, rep := range r.reps {
-		stats[rep.Zone] = metrics.Summarize(r.zones[rep.Zone].rtts)
+		stats[rep.Zone] = r.zones[rep.Zone].stats.Summary()
 	}
 	r.m.emit(EvStats, stats)
 	real := make(map[string]int, len(r.realLost))
@@ -926,13 +1198,22 @@ func (r *runner) flushLive() {
 		real[k] = v
 	}
 	r.m.emit(EvRealLoss, real)
+
+	warning := ""
+	if err := r.m.store.WriteError(); err != nil {
+		warning = "Messwerte können gerade nicht gespeichert werden (" + err.Error() + "). Die Messung läuft weiter, die Werte werden nachgetragen, sobald es wieder geht. Bitte freien Speicherplatz prüfen."
+	}
+	if warning != r.warning {
+		r.warning = warning
+		r.m.setStatus(func(s *Status) { s.Warning = warning })
+	}
 }
 
 // EvRealLoss carries per series the number of losses that reached the target
 // (as opposed to ICMP rate limiting at a single hop).
 const EvRealLoss = "realloss"
 
-func (r *runner) updatePath(ctx context.Context, hops []path.Hop) {
+func (r *runner) updatePath(hops []path.Hop) {
 	if samePath(r.hops, hops) {
 		return
 	}
@@ -946,18 +1227,19 @@ func (r *runner) updatePath(ctx context.Context, hops []path.Hop) {
 				"Die Messpunkte bleiben unverändert: " + repsText(r.reps) + "."})
 		return
 	}
-	old, oldReps := r.hops, r.reps
-	r.hops = hops
-	r.reps = path.Representatives(ctx, r.m.prober, hops, r.dst)
-	r.syncWatched()
-	detail := "Änderung: " + diffPath(old, hops) + ". Neue Route: " + describePath(hops, r.names) + "."
-	if repsText(oldReps) != repsText(r.reps) {
-		detail += " Messpunkte: " + repsText(oldReps) + " → " + repsText(r.reps) + "."
-	}
-	r.logEvent(store.Event{Kind: KindPathChange, Severity: "warn", Title: "Routenwechsel erkannt", Detail: detail})
-	r.m.store.SavePath(r.sid, time.Now(), hops)
-	r.m.setStatus(func(s *Status) { s.Hops, s.Reps = hops, r.reps })
-	r.m.emit(EvPath, hops)
+	r.findReps(hops, func(r *runner, reps []path.Representative) {
+		old, oldReps := r.hops, r.reps
+		r.hops, r.reps = hops, reps
+		r.syncWatched()
+		detail := "Änderung: " + diffPath(old, hops) + ". Neue Route: " + describePath(hops, r.names) + "."
+		if repsText(oldReps) != repsText(reps) {
+			detail += " Messpunkte: " + repsText(oldReps) + " → " + repsText(reps) + "."
+		}
+		r.logEvent(store.Event{Kind: KindPathChange, Severity: "warn", Title: "Routenwechsel erkannt", Detail: detail})
+		r.m.store.SavePath(r.sid, time.Now(), hops)
+		r.m.setStatus(func(s *Status) { s.Hops, s.Reps = hops, reps })
+		r.m.emit(EvPath, hops)
+	})
 }
 
 func samePath(a, b []path.Hop) bool {

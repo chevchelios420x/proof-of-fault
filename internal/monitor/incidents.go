@@ -261,7 +261,7 @@ func (r *runner) splitIncident() {
 	}
 	if old.lastProblem >= old.pre {
 		in := buildIncident(old)
-		in, _ = r.m.store.AddIncident(r.sid, in)
+		in = r.m.store.AddIncident(r.sid, in)
 		r.m.emit(EvIncident, in)
 	}
 	start := max(0, at-r.cfg.IncidentPreSec)
@@ -281,7 +281,7 @@ func (r *runner) closeIncident() {
 		return
 	}
 	in := buildIncident(b)
-	in, _ = r.m.store.AddIncident(r.sid, in)
+	in = r.m.store.AddIncident(r.sid, in)
 	r.m.emit(EvIncident, in)
 }
 

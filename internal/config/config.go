@@ -2,7 +2,10 @@
 // appearance). They are stored as JSON in the database.
 package config
 
-import "time"
+import (
+	"maps"
+	"time"
+)
 
 // Spike defines when a latency value counts as spike in one zone: it must
 // exceed Factor × the usual value (median of the last minute) and be at
@@ -140,6 +143,8 @@ func Defaults() Settings {
 // Normalize fills missing values with defaults and clamps ranges.
 func (s Settings) Normalize() Settings {
 	d := Defaults()
+	// Work on copies: other goroutines may be reading the maps.
+	s.Spikes, s.Sounds.Zones = maps.Clone(s.Spikes), maps.Clone(s.Sounds.Zones)
 	if s.Spikes == nil {
 		s.Spikes = map[string]Spike{}
 	}

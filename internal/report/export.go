@@ -28,11 +28,14 @@ func csvLine(s store.Sample) string {
 }
 
 // WriteCSV writes the raw samples (semicolon separated for German Excel).
-func WriteCSV(w io.Writer, samples []store.Sample) error {
+func WriteCSV(w io.Writer, st *store.Store, id int64) error {
 	bw := bufio.NewWriter(w)
 	bw.WriteString("zeit;unix_ms;zone;rtt_ms;verlust\n")
-	for _, s := range samples {
-		bw.WriteString(csvLine(s))
+	if err := st.EachSample(id, 0, func(s store.Sample) error {
+		_, err := bw.WriteString(csvLine(s))
+		return err
+	}); err != nil {
+		return err
 	}
 	return bw.Flush()
 }
